@@ -1,16 +1,17 @@
 monoString* CreateIl2cppString(const char *str){
-    dlerror();
     auto handle = dlopen("libil2cpp.so", RTLD_LAZY);
-    const char* openerror = dlerror();
-    if(openerror){
-        LOGE(OBFUSCATE("Error Opening Lib: %s"), openerror);
+    if(!handle){
+        LOGE(OBFUSCATE("Error Opening Lib: %s"), dlerror());
         return nullptr;
     }
-        const char* symerror = dlerror();
-        if(symerror){
-            LOGE(OBFUSCATE("Error Finding Symbol: %s"), symerror);
-            return nullptr;
-        }
-        monoString *(*il2cpp_string_new)(const char *) = (monoString *(*)(const char *))dlsym(handle, OBFUSCATE("il2cpp_string_new"));
-        return il2cpp_string_new(str);
+    
+    typedef monoString* (*il2cpp_string_new_t)(const char*);
+    il2cpp_string_new_t il2cpp_string_new = (il2cpp_string_new_t)dlsym(handle, OBFUSCATE("il2cpp_string_new"));
+    
+    if(!il2cpp_string_new){
+        LOGE(OBFUSCATE("Could not find il2cpp_string_new symbol!"));
+        return nullptr;
+    }
+    
+    return il2cpp_string_new(str);
 }

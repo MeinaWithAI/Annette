@@ -25,6 +25,8 @@ public class ColorPickerView extends View {
 
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        if (w <= 0 || h <= 0) return;
         radius = Math.min(w, h) / 2;
         wheelBitmap = createColorWheel(radius * 2, radius * 2);
     }
@@ -61,21 +63,28 @@ public class ColorPickerView extends View {
     private Bitmap createColorWheel(int w, int h) {
         Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         int[] pixels = new int[w * h];
+        
+        float radiusX = w / 2f;
+        float radiusY = h / 2f;
+        float maxRadius = Math.min(radiusX, radiusY);
+        float[] hsv = new float[3];
+        hsv[2] = 1f; // Value
 
         for (int y = 0; y < h; y++) {
             for (int x = 0; x < w; x++) {
-                float dx = x - w / 2f;
-                float dy = y - h / 2f;
+                float dx = x - radiusX;
+                float dy = y - radiusY;
                 float dist = (float) Math.sqrt(dx * dx + dy * dy);
 
-                if (dist <= w / 2f) {
+                if (dist <= maxRadius) {
                     float angle = (float) Math.atan2(dy, dx);
                     float hue = (float) Math.toDegrees(angle);
                     if (hue < 0) hue += 360;
 
-                    float sat = dist / (w / 2f);
+                    float sat = dist / maxRadius;
 
-                    float[] hsv = { hue, sat, 1f };
+                    hsv[0] = hue;
+                    hsv[1] = sat;
                     pixels[y * w + x] = Color.HSVToColor(hsv);
                 } else {
                     pixels[y * w + x] = 0x00000000;

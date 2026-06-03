@@ -80,7 +80,9 @@ public:
         float y = 0.f;
 
         int stackIndex = stackCount[anchor]++;
-        float verticalOffset = stackIndex * (size + 8.0f);
+        float lineGap = 3.0f * density;
+        float verticalOffset = stackIndex * (size + lineGap);
+        float baselineDescent = size * 0.2f;
 
         switch (anchor) {
 
@@ -123,19 +125,19 @@ public:
             case Anchor::BOTTOM_LEFT:
                 align = 0;
                 x = margin;
-                y = height - margin - verticalOffset;
+                y = height - margin - verticalOffset - baselineDescent;
                 break;
 
             case Anchor::BOTTOM_CENTER:
                 align = 1;
                 x = width / 2.0f;
-                y = height - margin - verticalOffset;
+                y = height - margin - verticalOffset - baselineDescent;
                 break;
 
             case Anchor::BOTTOM_RIGHT:
                 align = 2;
                 x = width - margin;
-                y = height - margin - verticalOffset;
+                y = height - margin - verticalOffset - baselineDescent;
                 break;
         }
 

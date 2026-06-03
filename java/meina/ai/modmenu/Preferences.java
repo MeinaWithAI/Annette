@@ -9,6 +9,8 @@ import android.os.Build;
 
 import java.util.LinkedHashSet;
 import java.util.Set;
+import java.util.Map;
+import java.util.HashMap;
 
 import static android.preference.PreferenceManager.getDefaultSharedPreferences;
 
@@ -26,29 +28,43 @@ public class Preferences {
     private static final long DEFAULT_LONG_VALUE = 0L; //-1L
     private static final boolean DEFAULT_BOOLEAN_VALUE = false;
 
+    private static final Map<Integer, Integer> sessionInts = new HashMap<>();
+    private static final Map<Integer, Float> sessionFloats = new HashMap<>();
+    private static final Map<Integer, String> sessionStrings = new HashMap<>();
+    private static final Map<Integer, Boolean> sessionBools = new HashMap<>();
+
     public static native void Changes(Context con, int fNum, String fName, int i, float q, boolean bool, String str);
 
     public static void changeFeatureInt(String featureName, int featureNum, int value) {
+        sessionInts.put(featureNum, value);
         Preferences.with(context).writeInt(featureNum, value);
         Changes(context, featureNum, featureName, value, 0, false, null);
     }
 
     public static void changeFeatureFloat(String featureName, int featureNum, float value) {
+        sessionFloats.put(featureNum, value);
         Preferences.with(context).writeFloat(featureNum, value);
         Changes(context, featureNum, featureName, 0, value, false, null);
     }
 
     public static void changeFeatureString(String featureName, int featureNum, String str) {
+        sessionStrings.put(featureNum, str);
         Preferences.with(context).writeString(featureNum, str);
         Changes(context, featureNum, featureName, 0, 0, false, str);
     }
 
     public static void changeFeatureBool(String featureName, int featureNum, boolean bool) {
+        sessionBools.put(featureNum, bool);
         Preferences.with(context).writeBoolean(featureNum, bool);
         Changes(context, featureNum, featureName, 0, 0, bool, null);
     }
 
     public static int loadPrefInt(String featureName, int featureNum) {
+        if (sessionInts.containsKey(featureNum)) {
+            int i = sessionInts.get(featureNum);
+            Changes(context, featureNum, featureName, i, 0, false, null);
+            return i;
+        }
         if (loadPref) {
             int i = Preferences.with(context).readInt(featureNum);
             Changes(context, featureNum, featureName, i, 0, false, null);
@@ -58,6 +74,11 @@ public class Preferences {
     }
     
     public static float loadPrefFloat(String featureName, int featureNum) {
+        if (sessionFloats.containsKey(featureNum)) {
+            float i = sessionFloats.get(featureNum);
+            Changes(context, featureNum, featureName, 0, i, false, null);
+            return i;
+        }
         if (loadPref) {
             float i = Preferences.with(context).readFloat(featureNum);
             Changes(context, featureNum, featureName, 0, i, false, null);
@@ -67,6 +88,11 @@ public class Preferences {
     }
 
     public static boolean loadPrefBool(String featureName, int featureNum, boolean bDef) {
+        if (sessionBools.containsKey(featureNum)) {
+            boolean bool = sessionBools.get(featureNum);
+            Changes(context, featureNum, featureName, 0, 0, bool, null);
+            return bool;
+        }
         boolean bool = Preferences.with(context).readBoolean(featureNum, bDef);
         if (featureNum == -1) {
             loadPref = bool;
@@ -84,6 +110,11 @@ public class Preferences {
     }
 
     public static String loadPrefString(String featureName, int featureNum) {
+        if (sessionStrings.containsKey(featureNum)) {
+            String str = sessionStrings.get(featureNum);
+            Changes(context, featureNum, featureName, 0, 0, false, str);
+            return str;
+        }
         if (loadPref || featureNum <= 0) {
             String str = Preferences.with(context).readString(featureNum);
             Changes(context, featureNum, featureName, 0, 0, false, str);

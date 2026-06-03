@@ -86,62 +86,59 @@ public class JoystickView extends View {
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
-
         int action = event.getActionMasked();
         int actionIndex = event.getActionIndex();
         int pointerId = event.getPointerId(actionIndex);
 
         switch (action) {
-
             case MotionEvent.ACTION_DOWN:
             case MotionEvent.ACTION_POINTER_DOWN: {
-
-                float x = event.getX(actionIndex);
-                float y = event.getY(actionIndex);
-
-                if (activePointerId == -1 && isInsideBase(x, y)) {
-
-                    activePointerId = pointerId;
-                    updateKnob(x, y);
-
-                    return true; // capture joystick finger only
+                if (activePointerId == -1) {
+                    float x = event.getX(actionIndex);
+                    float y = event.getY(actionIndex);
+                    if (isInsideBase(x, y)) {
+                        activePointerId = pointerId;
+                        updateKnob(x, y);
+                        return true;
+                    }
                 }
-
-                return false;
+                return true;
             }
 
             case MotionEvent.ACTION_MOVE: {
-
                 if (activePointerId == -1)
-                    return false;
+                    return true;
 
                 int index = event.findPointerIndex(activePointerId);
-                if (index == -1)
-                    return false;
+                if (index == -1) {
+                    activePointerId = -1;
+                    resetKnob();
+                    return true;
+                }
 
-                updateKnob(event.getX(index), event.getY(index));
+                int historySize = event.getHistorySize();
+                for (int i = 0; i <= historySize; i++) {
+                    float x = (i < historySize) ? event.getHistoricalX(index, i) : event.getX(index);
+                    float y = (i < historySize) ? event.getHistoricalY(index, i) : event.getY(index);
+                    updateKnobNoInvalidate(x, y);
+                }
 
-                // ⭐ IMPORTANT CHANGE
-                return false; // allow Unity to process move too
+                invalidate();
+                return true;
             }
 
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_POINTER_UP:
             case MotionEvent.ACTION_CANCEL: {
-
                 if (pointerId == activePointerId) {
-
                     activePointerId = -1;
                     resetKnob();
-
-                    return true;
                 }
-
-                return false;
+                return true;
             }
         }
 
-        return false;
+        return true;
     }
 
     private boolean isInsideBase(float x, float y) {
@@ -158,6 +155,28 @@ public class JoystickView extends View {
             listener.onMove(0f, 0f);
 
         invalidate();
+    }
+
+    private void updateKnobNoInvalidate(float x, float y) {
+        float dx = x - centerX;
+        float dy = y - centerY;
+
+        float distance = (float)Math.sqrt(dx * dx + dy * dy);
+
+        if (distance < baseRadius) {
+            knobX = x;
+            knobY = y;
+        } else {
+            float ratio = baseRadius / distance;
+            knobX = centerX + dx * ratio;
+            knobY = centerY + dy * ratio;
+        }
+
+        float inputX = (knobX - centerX) / baseRadius;
+        float inputY = (knobY - centerY) / baseRadius;
+
+        if (listener != null)
+            listener.onMove(inputX, inputY);
     }
 
     private void updateKnob(float x, float y) {

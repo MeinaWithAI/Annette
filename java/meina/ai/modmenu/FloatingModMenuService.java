@@ -451,6 +451,7 @@ private int lastHandsType = 0;
         private final boolean[] pendingStart = new boolean[VIDEO_COUNT];
         private final SurfaceTexture[] surfaces = new SurfaceTexture[VIDEO_COUNT];
         private final int[] textureIds = new int[VIDEO_COUNT];
+        private final float[] lastAppliedSpeeds = new float[VIDEO_COUNT];
         private FloatBuffer vertexBuffer, texBuffer;
         private int program;
         private final float[] vertices = {
@@ -492,6 +493,23 @@ private int lastHandsType = 0;
         @Override
         public void onDrawFrame(GL10 gl) {
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                try {
+                    float targetSpeed = FloatingModMenuService.getTimescaleValue();
+                    for (int i = 0; i < VIDEO_COUNT; i++) {
+                        if (isPrepared[i] && players[i] != null && players[i].isPlaying()) {
+                            if (Math.abs(lastAppliedSpeeds[i] - targetSpeed) > 0.01f) {
+                                lastAppliedSpeeds[i] = targetSpeed;
+                                PlaybackParams params = players[i].getPlaybackParams();
+                                if (params == null) params = new PlaybackParams();
+                                params.setSpeed(targetSpeed);
+                                params.setPitch(targetSpeed);
+                                players[i].setPlaybackParams(params);
+                            }
+                        }
+                    }
+                } catch (Exception e) {}
+            }
             for (int i = 0; i < VIDEO_COUNT; i++) {
                 if (isPrepared[i] && players[i] != null && players[i].isPlaying()) {
                     surfaces[i].updateTexImage();
@@ -571,7 +589,7 @@ private int lastHandsType = 0;
             int[] tex = new int[1];
             GLES20.glGenTextures(1, tex, 0);
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, tex[0]);
-            GLES20.glTexParameterf(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST);
+            GLES20.glTexParameterf(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
             GLES20.glTexParameterf(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
             return tex[0];
         }
@@ -610,23 +628,40 @@ private int lastHandsType = 0;
             "}";
         private static final String fragmentShader =
             "#extension GL_OES_EGL_image_external : require\n" +
-            "precision mediump float;" +
-            "uniform samplerExternalOES u_Texture;" +
-            "uniform int u_SourceType;" +
-            "varying vec2 v_TexCoord;" +
+            "precision mediump float;\n" +
+            "uniform samplerExternalOES u_Texture;\n" +
+            "uniform int u_SourceType;\n" +
+            "varying vec2 v_TexCoord;\n" +
+            "float getMask(vec2 uv, vec3 key, float thresh) {\n" +
+            "  vec4 c = texture2D(u_Texture, uv);\n" +
+            "  float chromaDist = c.g - max(c.r, c.b);\n" +
+            "  float keyDist = key.g - max(key.r, key.b);\n" +
+            "  float similarity = clamp(chromaDist / (keyDist + 0.001), 0.0, 1.0);\n" +
+            "  return 1.0 - smoothstep(thresh - 0.05, thresh + 0.05, similarity);\n" +
+            "}\n" +
             "void main() {\n" +
             "  vec4 c = texture2D(u_Texture, v_TexCoord);\n" +
             "  vec3 key = (u_SourceType == 1) ? vec3(0.094, 0.945, 0.216) : vec3(0.055, 0.973, 0.0);\n" +
-            "  float thresh = (u_SourceType == 1) ? 0.55 : 0.75;\n" +
-            "  float soft = 0.1;\n" +
-            "  float dist = distance(c.rgb, key);\n" +
-            "  float mask = smoothstep(thresh, thresh + soft, dist);\n" +
-            "  float spill = clamp((c.g - max(c.r, c.b)) * 4.0, 0.0, 1.0);\n" +
-            "  float gray = dot(c.rgb, vec3(0.299, 0.587, 0.114));\n" +
-            "  c.rgb = mix(vec3(gray), c.rgb, 1.0 - spill * (1.0 - mask));\n" +
-            "  c.g *= 0.97;\n" +
+            "  float thresh = (u_SourceType == 1) ? 0.35 : 0.65;\n" +
+            // 9-Tap Spatial Blur for true edge feathering
+            // Adjust the vec2 radius (e.g. 2.5) to make the feathering thicker/thinner
+            "  vec2 radius = vec2(1.5 / 800.0, 1.5 / 600.0);\n" +
+            "  float mask = getMask(v_TexCoord, key, thresh);\n" +
+            "  mask += getMask(v_TexCoord + vec2(radius.x, 0.0), key, thresh);\n" +
+            "  mask += getMask(v_TexCoord + vec2(-radius.x, 0.0), key, thresh);\n" +
+            "  mask += getMask(v_TexCoord + vec2(0.0, radius.y), key, thresh);\n" +
+            "  mask += getMask(v_TexCoord + vec2(0.0, -radius.y), key, thresh);\n" +
+            "  mask += getMask(v_TexCoord + vec2(radius.x, radius.y), key, thresh);\n" +
+            "  mask += getMask(v_TexCoord + vec2(-radius.x, radius.y), key, thresh);\n" +
+            "  mask += getMask(v_TexCoord + vec2(radius.x, -radius.y), key, thresh);\n" +
+            "  mask += getMask(v_TexCoord + vec2(-radius.x, -radius.y), key, thresh);\n" +
+            "  mask /= 9.0;\n" +
+            // Discard fully transparent pixels immediately to save fill-rate operations (huge perf boost)
             "  if (mask < 0.01) discard;\n" +
-            "  gl_FragColor = vec4(c.rgb, mask);\n" +
+            // Despill: suppress harsh green fringes on edges
+            "  c.g = min(c.g, mix(max(c.r, c.b) * 1.1, c.g, mask));\n" +
+            // Return premultiplied alpha. Android's Translucent SurfaceFlinger expects premultiplied vectors.
+            "  gl_FragColor = vec4(c.rgb * mask, mask);\n" +
             "}";
     }
 }
@@ -661,6 +696,10 @@ public class FloatingModMenuService extends Service {
     ImageView startimage;
     FrameLayout rootFrame;
     ScrollView scrollView;
+    /** NEW: Lazy ListView replaces the old patches LinearLayout + ScrollView */
+    android.widget.ListView patchesListView;
+    FrameLayout menuContent;
+    ScrollView settingsScrollView;
     Context getContext = this;
     public static native void DrawOn(ESPView espView, Canvas canvas);
     private WindowManager.LayoutParams espParams;
@@ -679,6 +718,7 @@ public class FloatingModMenuService extends Service {
     private WindowManager.LayoutParams joystickParams;
     private boolean joystickVisible = false;
     public static native void nativeJoystick(float x, float y);
+    public static native float getTimescaleValue();
     private FrameLayout joystickContainer;
     private boolean freecamEnabled = false;
     private native void Changes(int featNum, boolean value);
@@ -688,7 +728,7 @@ public class FloatingModMenuService extends Service {
     private Handler uiHandler = new Handler(Looper.getMainLooper());
     int ICON_SELECTION = 0;
     String[] ICON_OPTIONS = {"Annette", "YueAdvanced"};
-    private Handler handler;
+    private Handler handler = new Handler(Looper.getMainLooper());
     private TextView textView;
     private LinearLayout linLayout;
     private MediaPlayer mediaPlayer = null;
@@ -708,6 +748,7 @@ public class FloatingModMenuService extends Service {
     private HashSet<String> favoriteConfigs = new HashSet<>();
     private HashSet<String> lockedConfigs = new HashSet<>();
     private HashMap<String,String> configTags = new HashMap<>();
+    private final Map<String, Drawable> cityIconCache = new HashMap<>();
     native void setTitleText(TextView textView);
     native void setHeadingText(TextView textView);
     native String Icon();
@@ -793,15 +834,23 @@ public class FloatingModMenuService extends Service {
                 : name.toLowerCase().contains(query.toLowerCase());
         if (matches) filtered.add(feature);
     }
-    patches.removeAllViews();
     if (filtered.isEmpty()) {
+        patches.removeAllViews();
         TextView tv = new TextView(this);
         tv.setText("No results for: " + query);
+        tv.setTextColor(Color.WHITE);
+        tv.setPadding(dp(10), dp(10), dp(10), dp(10));
         patches.addView(tv);
+        patchesListView.setAdapter(new android.widget.BaseAdapter() {
+            @Override public int getCount() { return 1; }
+            @Override public Object getItem(int p) { return null; }
+            @Override public long getItemId(int p) { return 0; }
+            @Override public View getView(int p, View cv, ViewGroup vg) { return patches; }
+        });
     } else {
         isSearching = true;
-        patches.addView(Category("Search Results"));
-        featureList(filtered.toArray(new String[0]), patches);
+        patchesListView.setAdapter(
+            new FeatureListAdapter(FloatingModMenuService.this, filtered.toArray(new String[0])));
         isSearching = false;
         if (activeConfig != null) {
             ConfigManager.ConfigData data = configManager.loadConfig(activeConfig);
@@ -810,14 +859,13 @@ public class FloatingModMenuService extends Service {
             }
         }
     }
-    scrollView.scrollTo(0, 0);
+    patchesListView.setSelection(0);
 }
     private void showAllFeatures() {
-    patches.removeAllViews();
     isSearching = false;
-    featureList(getFeatureList(), patches);
-    isSearching = false;
-    scrollView.scrollTo(0, 0);
+    patchesListView.setAdapter(
+        new FeatureListAdapter(FloatingModMenuService.this, getFeatureList()));
+    patchesListView.setSelection(0);
 }
     private String extractFeatureName(String feature) {
         if (feature.contains("_True")) {
@@ -926,7 +974,7 @@ private void startForegroundCheckLoop() {
                 hideJoystick();
             }
             wasInForeground = isInForeground;
-            focusHandler.postDelayed(this, 500);
+            focusHandler.postDelayed(this, 2000);
         }
     };
     focusHandler.post(focusCheckRunnable);
@@ -1051,368 +1099,111 @@ private void autoApplyLastConfig() {
 }
 private void applyConfig(HashMap<Integer,String> data) {
     if (data == null) return;
-    for (HashMap.Entry<Integer,String> e : data.entrySet()) {
-        int id = e.getKey();
-        boolean value = Boolean.parseBoolean(e.getValue());
-        CheckBox cb = featureCheckBoxes.get(id);
-        if (cb != null) cb.setChecked(value);
-        try { Changes(id,value); } catch(Throwable ignored){}
+    FeatureListAdapter tempAdapter = new FeatureListAdapter(this, getFeatureList());
+    if (tempAdapter.getItems() != null) {
+        applyRecursive(data, tempAdapter.getItems());
+    }
+    
+    if (patchesListView != null && patchesListView.getAdapter() != null) {
+        ((android.widget.BaseAdapter) patchesListView.getAdapter()).notifyDataSetChanged();
     }
 }
-private LinearLayout createConfigItem(final String name, final String desc, final boolean active) {
-    LinearLayout item = new LinearLayout(this);
-    item.setOrientation(LinearLayout.VERTICAL);
-    item.setPadding(dp(12),dp(10),dp(12),dp(10));
-    GradientDrawable bg = new GradientDrawable();
-    bg.setCornerRadius(dp(10));
-    if (favoriteConfigs.contains(name)) {
-        bg.setStroke(dp(2),Color.parseColor("#FFD700"));
-    } else if (active) {
-        bg.setStroke(dp(2),Color.parseColor("#00FF88"));
-    } else {
-        bg.setStroke(dp(2),Color.parseColor("#555555"));
+
+private void applyRecursive(HashMap<Integer,String> data, List<FeatureListAdapter.FeatureItem> list) {
+    for (FeatureListAdapter.FeatureItem item : list) {
+        if (!data.containsKey(item.featNum)) {
+            if (item.children != null) applyRecursive(data, item.children);
+            continue;
+        }
+        String valStr = data.get(item.featNum);
+
+        switch (item.type) {
+            case FeatureListAdapter.TYPE_TOGGLE:
+            case FeatureListAdapter.TYPE_BUTTON_ONOFF:
+            case FeatureListAdapter.TYPE_CHECKBOX:
+                boolean b = Boolean.parseBoolean(valStr);
+                Preferences.changeFeatureBool(item.featName, item.featNum, b);
+                break;
+            case FeatureListAdapter.TYPE_SEEKBAR:
+            case FeatureListAdapter.TYPE_SPINNER:
+            case FeatureListAdapter.TYPE_SPINNER_ICON:
+            case FeatureListAdapter.TYPE_RADIO:
+            case FeatureListAdapter.TYPE_COLOR_PICKER:
+                try {
+                    int i = Integer.parseInt(valStr);
+                    Preferences.changeFeatureInt(item.featName, item.featNum, i);
+                } catch (Exception ignored){}
+                break;
+            case FeatureListAdapter.TYPE_INPUT_FLOAT:
+                try {
+                    float f = Float.parseFloat(valStr);
+                    Preferences.changeFeatureFloat(item.featName, item.featNum, f);
+                } catch (Exception ignored){}
+                break;
+            case FeatureListAdapter.TYPE_INPUT_TEXT:
+            case FeatureListAdapter.TYPE_INPUT_VALUE:
+                Preferences.changeFeatureString(item.featName, item.featNum, valStr);
+                break;
+        }
+
+        if (item.children != null) {
+            applyRecursive(data, item.children);
+        }
     }
-    bg.setColor(Color.parseColor("#1A1A1A"));
-    item.setBackground(bg);
-    TextView title = new TextView(this);
-    title.setText(name);
-    title.setTypeface(exoBold);
-    title.setTextColor(active?Color.WHITE:Color.parseColor("#888888"));
-    TextView d = new TextView(this);
-    d.setText(desc + buildTag(name));
-    d.setTextSize(12f);
-    d.setTextColor(active?Color.parseColor("#AAAAAA"):Color.parseColor("#666666"));
-    item.addView(title);
-    item.addView(d);
-    if (active) {
-        ObjectAnimator glow = ObjectAnimator.ofFloat(item,"alpha",0.85f,1f);
-        glow.setDuration(900);
-        glow.setRepeatCount(ValueAnimator.INFINITE);
-        glow.setRepeatMode(ValueAnimator.REVERSE);
-        glow.start();
+}
+    public void executeSaveConfig(String name, String desc) {
+        collectAllFeatureValues();
+        configManager.saveConfig(name, desc, featureValues);
     }
-    return item;
-}
-private String buildTag(String name){
-    if(!configTags.containsKey(name)) return "";
-    return "\nTag: "+configTags.get(name);
-}
-private String buildFeaturePreview(HashMap<Integer,String> f){
-    int c=0;
-    for(String v:f.values()){
-        if(Boolean.parseBoolean(v)) c++;
+
+    public void executeUpdateConfig(String name) {
+        ConfigManager.ConfigData data = configManager.loadConfig(name);
+        String desc = data != null ? data.description : "";
+        executeSaveConfig(name, desc);
     }
-    return c+" features enabled";
-}
-private void showConfigSelectorDialog(){
-    dismissCurrentDialog();
-    final List<String> configs = configManager.listConfigs();
-    if(configs.isEmpty()){
-        showCreateConfigDialog(false);
-        return;
+private void collectAllFeatureValues() {
+    featureValues.clear();
+    FeatureListAdapter tempAdapter = new FeatureListAdapter(this, getFeatureList());
+    if (tempAdapter.getItems() != null) {
+        collectRecursive(tempAdapter.getItems());
     }
-    LinearLayout root = createBaseDialogLayout(this,"Configs","Select or manage");
-    ScrollView scroll = new ScrollView(this);
-    LinearLayout list = new LinearLayout(this);
-    list.setOrientation(LinearLayout.VERTICAL);
-    scroll.addView(list);
-    Collections.sort(configs,new Comparator<String>(){
-        public int compare(String a,String b){
-            boolean fa=favoriteConfigs.contains(a);
-            boolean fb=favoriteConfigs.contains(b);
-            if(fa==fb) return a.compareTo(b);
-            return fa?-1:1;
+}
+
+private void collectRecursive(List<FeatureListAdapter.FeatureItem> list) {
+    if (list == null) return;
+    for (FeatureListAdapter.FeatureItem item : list) {
+        switch (item.type) {
+            case FeatureListAdapter.TYPE_TOGGLE:
+            case FeatureListAdapter.TYPE_BUTTON_ONOFF:
+            case FeatureListAdapter.TYPE_CHECKBOX:
+                boolean b = Preferences.loadPrefBool(item.featName, item.featNum, item.switchedOn);
+                featureValues.put(item.featNum, String.valueOf(b));
+                break;
+            case FeatureListAdapter.TYPE_SEEKBAR:
+            case FeatureListAdapter.TYPE_SPINNER:
+            case FeatureListAdapter.TYPE_SPINNER_ICON:
+            case FeatureListAdapter.TYPE_RADIO:
+            case FeatureListAdapter.TYPE_COLOR_PICKER:
+                int i = Preferences.loadPrefInt(item.featName, item.featNum);
+                featureValues.put(item.featNum, String.valueOf(i));
+                break;
+            case FeatureListAdapter.TYPE_INPUT_FLOAT:
+                float f = Preferences.loadPrefFloat(item.featName, item.featNum);
+                featureValues.put(item.featNum, String.valueOf(f));
+                break;
+            case FeatureListAdapter.TYPE_INPUT_TEXT:
+            case FeatureListAdapter.TYPE_INPUT_VALUE:
+                String s = Preferences.loadPrefString(item.featName, item.featNum);
+                if (s != null) featureValues.put(item.featNum, s);
+                break;
         }
-    });
-    for(String cfg:configs){
-        final ConfigManager.ConfigData data = configManager.loadConfig(cfg);
-        if(data==null) continue;
-        boolean active = cfg.equals(activeConfig);
-        LinearLayout item = createConfigItem(cfg,data.description+"\n"+buildFeaturePreview(data.features),active);
-        final String name = cfg;
-        item.setOnClickListener(new View.OnClickListener(){
-            public void onClick(View v){
-                applyConfig(data.features);
-                activeConfig=name;
-                configManager.setLastUsed(name);
-                showConfigSelectorDialog();
-            }
-        });
-        item.setOnLongClickListener(new View.OnLongClickListener(){
-            public boolean onLongClick(View v){
-                showConfigOptions(name);
-                return true;
-            }
-        });
-        list.addView(item);
+        if (item.children != null) {
+            collectRecursive(item.children);
+        }
     }
-    root.addView(scroll,new LinearLayout.LayoutParams(MATCH_PARENT,dp(320)));
-    LinearLayout row = new LinearLayout(this);
-    row.setGravity(Gravity.END);
-    Button create = new Button(this);
-    create.setText("Create");
-    Button close = new Button(this);
-    close.setText("Close");
-    create.setOnClickListener(new View.OnClickListener(){
-        public void onClick(View v){
-            showCreateConfigDialog(true);
-        }
-    });
-    close.setOnClickListener(new View.OnClickListener(){
-        public void onClick(View v){
-            dismissCurrentDialog();
-        }
-    });
-    row.addView(create);
-    row.addView(close);
-    root.addView(row);
-    dialog=createStyledDialog(this,root);
-    dialog.show();
 }
-private void showCreateConfigDialog(final boolean allowCancelToSelector){
-    dismissCurrentDialog();
-    LinearLayout root = createBaseDialogLayout(this,"Create Config","Create a new profile");
-    final EditText name = new EditText(this);
-    name.setHint("Config Name");
-    name.setTextColor(Color.WHITE);
-    name.setHintTextColor(Color.GRAY);
-    final EditText desc = new EditText(this);
-    desc.setHint("Description");
-    desc.setTextColor(Color.WHITE);
-    desc.setHintTextColor(Color.GRAY);
-    root.addView(name);
-    root.addView(desc);
-    LinearLayout row = new LinearLayout(this);
-    row.setGravity(Gravity.END);
-    Button cancel = new Button(this);
-    cancel.setText("Cancel");
-    Button save = new Button(this);
-    save.setText("Save");
-    cancel.setOnClickListener(new View.OnClickListener(){
-        public void onClick(View v){
-            dismissCurrentDialog();
-            if(allowCancelToSelector) showConfigSelectorDialog();
-        }
-    });
-    save.setOnClickListener(new View.OnClickListener(){
-        public void onClick(View v){
-            String n=name.getText().toString().trim();
-            if(n.isEmpty()) return;
-            configManager.saveConfig(n,desc.getText().toString(),featureValues);
-            activeConfig=n;
-            configManager.setLastUsed(n);
-            showConfigSelectorDialog();
-        }
-    });
-    row.addView(cancel);
-    row.addView(save);
-    root.addView(row);
-    dialog=createStyledDialog(this,root);
-    dialog.show();
-}
-private void showConfigOptions(final String cfg){
-    dismissCurrentDialog();
-    final ConfigManager.ConfigData data = configManager.loadConfig(cfg);
-    LinearLayout root = createBaseDialogLayout(this,cfg,"Actions");
-    LinearLayout col = new LinearLayout(this);
-    col.setOrientation(LinearLayout.VERTICAL);
-    Button update=new Button(this);
-    update.setText("Update");
-    Button duplicate=new Button(this);
-    duplicate.setText("Duplicate");
-    Button export=new Button(this);
-    export.setText("Export");
-    Button importClip=new Button(this);
-    importClip.setText("Import Clipboard");
-    Button tag=new Button(this);
-    tag.setText("Tag");
-    Button fav=new Button(this);
-    fav.setText("Favorite");
-    Button lock=new Button(this);
-    lock.setText("Lock");
-    Button rename=new Button(this);
-    rename.setText("Rename");
-    Button delete=new Button(this);
-    delete.setText("Delete");
-    update.setOnClickListener(new View.OnClickListener(){
-        public void onClick(View v){
-            if(lockedConfigs.contains(cfg)) return;
-            configManager.saveConfig(cfg,data.description,featureValues);
-            showConfigSelectorDialog();
-        }
-    });
-    duplicate.setOnClickListener(new View.OnClickListener(){
-        public void onClick(View v){
-            configManager.saveConfig(cfg+"_copy",data.description,data.features);
-            showConfigSelectorDialog();
-        }
-    });
-    export.setOnClickListener(new View.OnClickListener(){
-        public void onClick(View v){ exportConfig(cfg); }
-    });
-    importClip.setOnClickListener(new View.OnClickListener(){
-        public void onClick(View v){ importClipboard(); }
-    });
-    tag.setOnClickListener(new View.OnClickListener(){
-        public void onClick(View v){ showTagDialog(cfg); }
-    });
-    fav.setOnClickListener(new View.OnClickListener(){
-        public void onClick(View v){
-            if(favoriteConfigs.contains(cfg)) favoriteConfigs.remove(cfg);
-            else favoriteConfigs.add(cfg);
-            showConfigSelectorDialog();
-        }
-    });
-    lock.setOnClickListener(new View.OnClickListener(){
-        public void onClick(View v){
-            if(lockedConfigs.contains(cfg)) lockedConfigs.remove(cfg);
-            else lockedConfigs.add(cfg);
-            showConfigSelectorDialog();
-        }
-    });
-    rename.setOnClickListener(new View.OnClickListener(){
-        public void onClick(View v){
-            if(lockedConfigs.contains(cfg)) return;
-            showRenameDialog(cfg,data);
-        }
-    });
-    delete.setOnClickListener(new View.OnClickListener(){
-        public void onClick(View v){
-            if(lockedConfigs.contains(cfg)) return;
-            showDeleteConfirm(cfg);
-        }
-    });
-    col.addView(update);
-    col.addView(duplicate);
-    col.addView(export);
-    col.addView(importClip);
-    col.addView(tag);
-    col.addView(fav);
-    col.addView(lock);
-    col.addView(rename);
-    col.addView(delete);
-    root.addView(col);
-    dialog=createStyledDialog(this,root);
-    dialog.show();
-}
-private void showRenameDialog(final String old,final ConfigManager.ConfigData data){
-    dismissCurrentDialog();
-    LinearLayout root = createBaseDialogLayout(this,"Edit Config","");
-    final EditText name=new EditText(this);
-    name.setText(old);
-    name.setTextColor(Color.WHITE);
-    final EditText desc=new EditText(this);
-    desc.setText(data.description);
-    desc.setTextColor(Color.WHITE);
-    root.addView(name);
-    root.addView(desc);
-    Button save=new Button(this);
-    save.setText("Save");
-    save.setOnClickListener(new View.OnClickListener(){
-        public void onClick(View v){
-            String n=name.getText().toString().trim();
-            if(n.isEmpty()) return;
-            configManager.deleteConfig(old);
-            configManager.saveConfig(n,desc.getText().toString(),data.features);
-            if(old.equals(activeConfig)){
-                activeConfig=n;
-                configManager.setLastUsed(n);
-            }
-            showConfigSelectorDialog();
-        }
-    });
-    root.addView(save);
-    dialog=createStyledDialog(this,root);
-    dialog.show();
-}
-private void showDeleteConfirm(final String name){
-    dismissCurrentDialog();
-    LinearLayout root=createBaseDialogLayout(this,"Delete","Delete "+name+"?");
-    LinearLayout row=new LinearLayout(this);
-    row.setGravity(Gravity.END);
-    Button cancel=new Button(this);
-    cancel.setText("Cancel");
-    Button del=new Button(this);
-    del.setText("Delete");
-    cancel.setOnClickListener(new View.OnClickListener(){
-        public void onClick(View v){
-            showConfigSelectorDialog();
-        }
-    });
-    del.setOnClickListener(new View.OnClickListener(){
-        public void onClick(View v){
-            configManager.deleteConfig(name);
-            if(name.equals(activeConfig)){
-                activeConfig=null;
-                configManager.setLastUsed(null);
-            }
-            showConfigSelectorDialog();
-        }
-    });
-    row.addView(cancel);
-    row.addView(del);
-    root.addView(row);
-    dialog=createStyledDialog(this,root);
-    dialog.show();
-}
-private EditText createStyledEditText(String hint) {
-    EditText et = new EditText(this);
-    et.setHint(hint);
-    et.setTextColor(Color.WHITE);
-    et.setHintTextColor(Color.parseColor("#888888"));
-    et.setBackgroundTintList(
-            ColorStateList.valueOf(Color.parseColor("#4CAF50"))
-    );
-    et.setPadding(dp(6), dp(8), dp(6), dp(8));
-    return et;
-}
-private void showTagDialog(final String cfg){
-    dismissCurrentDialog();
-    LinearLayout root=createBaseDialogLayout(this,"Tag","");
-    final EditText field = new EditText(this);
-    field.setHint("Config Name");
-    field.setTextColor(Color.WHITE);
-    field.setHintTextColor(Color.GRAY);
-    field.setText(configTags.containsKey(cfg)?configTags.get(cfg):"");
-    root.addView(field);
-    Button save=new Button(this);
-    save.setText("Save");
-    save.setOnClickListener(new View.OnClickListener(){
-        public void onClick(View v){
-            configTags.put(cfg,field.getText().toString());
-            showConfigSelectorDialog();
-        }
-    });
-    root.addView(save);
-    dialog=createStyledDialog(this,root);
-    dialog.show();
-}
-private void exportConfig(String name){
-    try{
-        JSONObject obj=configManager.exportConfig(name);
-        if(obj==null) return;
-        File f=new File(getExternalFilesDir(null),name+".json");
-        FileWriter w=new FileWriter(f);
-        w.write(obj.toString(2));
-        w.close();
-    }catch(Exception ignored){}
-}
-private void importClipboard(){
-    try{
-        ClipboardManager cm=(ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
-        if(!cm.hasPrimaryClip()) return;
-        String t=cm.getPrimaryClip().getItemAt(0).getText().toString();
-        JSONObject obj=new JSONObject(t);
-        configManager.importConfig(obj);
-        showConfigSelectorDialog();
-    }catch(Exception ignored){}
-}
-private void dismissCurrentDialog(){
-    try{
-        if(dialog!=null && dialog.isShowing()) dialog.dismiss();
-    }catch(Exception ignored){}
-    dialog=null;
-}
+
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -1798,8 +1589,17 @@ private void dismissCurrentDialog(){
         }
     }, length == Toast.LENGTH_SHORT ? 2000 : 3500);
 }
-       private void setMenuVisibility(int visibility) {
+    private void setMenuVisibility(int visibility) {
     mExpanded.setVisibility(visibility);
+    // Pause/resume the animated mesh background with menu visibility
+    if (mExpanded.getBackground() instanceof LayerDrawable) {
+        android.graphics.drawable.Drawable mesh =
+                ((LayerDrawable) mExpanded.getBackground()).getDrawable(1);
+        if (mesh instanceof AnimatedMeshDrawable) {
+            if (visibility == View.VISIBLE) ((AnimatedMeshDrawable) mesh).startAnimation();
+            else ((AnimatedMeshDrawable) mesh).stopAnimation();
+        }
+    }
     if (floatingTextOverlay == null) return;
     if (visibility == View.VISIBLE && isAppInForeground) {
         floatingTextOverlay.show();
@@ -1891,20 +1691,18 @@ private void dismissCurrentDialog(){
                 try {
                     settingsOpen = !settingsOpen;
                     if (settingsOpen) {
-                        scrollView.removeView(patches);
-                        scrollView.addView(mSettings);
-                        scrollView.scrollTo(0, 0);
+                        patchesListView.setVisibility(View.GONE);
+                        settingsScrollView.setVisibility(View.VISIBLE);
+                        settingsScrollView.scrollTo(0, 0);
                     } else {
-                        scrollView.removeView(mSettings);
-                        scrollView.addView(patches);
+                        settingsScrollView.setVisibility(View.GONE);
+                        patchesListView.setVisibility(View.VISIBLE);
                     }
                 } catch (IllegalStateException e) {
                 }
             }
         });
-        mSettings = new LinearLayout(this);
-        mSettings.setOrientation(LinearLayout.VERTICAL);
-        featureList(settingsList(), mSettings);
+
         RelativeLayout titleText = new RelativeLayout(this);
         titleText.setPadding(10, 5, 10, 5);
         titleText.setVerticalGravity(16);
@@ -1928,13 +1726,30 @@ private void dismissCurrentDialog(){
         heading.setGravity(Gravity.CENTER);
         heading.setPadding(0, 0, 0, 5);
         setHeadingText(heading);
-        scrollView = new ScrollView(this);
+        // ── Performance: FrameLayout host for ListView (features) + ScrollView (settings) ──
+        menuContent = new FrameLayout(this);
         scrlLL = new LinearLayout.LayoutParams(MATCH_PARENT, dp(MENU_HEIGHT));
         scrlLLExpanded = new LinearLayout.LayoutParams(MATCH_PARENT, mExpanded.getLayoutParams().height);
         scrlLLExpanded = new LinearLayout.LayoutParams(mExpanded.getLayoutParams());
         scrlLLExpanded.weight = 1.0f;
-        scrollView.setLayoutParams(Preferences.isExpanded ? scrlLLExpanded : scrlLL);
-        scrollView.setBackgroundColor(MENU_FEATURE_BG_COLOR);
+        menuContent.setLayoutParams(Preferences.isExpanded ? scrlLLExpanded : scrlLL);
+        menuContent.setBackgroundColor(MENU_FEATURE_BG_COLOR);
+        // Lazy feature list — only visible rows are created (~10 at a time, not 1000)
+        patchesListView = new android.widget.ListView(this);
+        patchesListView.setLayoutParams(new FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT));
+        patchesListView.setBackgroundColor(MENU_FEATURE_BG_COLOR);
+        patchesListView.setDivider(null);
+        patchesListView.setDividerHeight(0);
+        patchesListView.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        // Settings panel (small list, keeps ScrollView+LinearLayout approach)
+        settingsScrollView = new ScrollView(this);
+        settingsScrollView.setLayoutParams(new FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT));
+        settingsScrollView.setVisibility(View.GONE);
+        mSettings = new LinearLayout(this);
+        mSettings.setOrientation(LinearLayout.VERTICAL);
+        featureList(settingsList(), mSettings);
+        settingsScrollView.addView(mSettings);
+        // Keep patches as a fallback LinearLayout for transient messages (loading state, search empty)
         patches = new LinearLayout(this);
         patches.setOrientation(LinearLayout.VERTICAL);
         RelativeLayout relativeLayout = new RelativeLayout(this);
@@ -2016,7 +1831,7 @@ private void dismissCurrentDialog(){
         params.gravity = 51;
         params.x = 0;
         params.y = 100;
-        rootFrame.addView(mRootContainer);
+        rootFrame.addView(mRootContainer, new FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT));
         mRootContainer.addView(mCollapsed);
         mRootContainer.addView(mExpanded);
         if (IconWebViewData() != null) {
@@ -2028,8 +1843,9 @@ private void dismissCurrentDialog(){
         titleText.addView(settings);
         mExpanded.addView(titleText);
         mExpanded.addView(heading);
-        scrollView.addView(patches);
-        mExpanded.addView(scrollView);
+        menuContent.addView(patchesListView);
+        menuContent.addView(settingsScrollView);
+        mExpanded.addView(menuContent);
         mExpanded.addView(LtTxt, -1, -2);
         LtTxt.addView(txtlt);
         relativeLayout.addView(hideBtn);
@@ -2045,14 +1861,24 @@ private void dismissCurrentDialog(){
             public void run() {
                 if (Preferences.loadPref && !isGameLibLoaded() && !stopChecking) {
                     if (!viewLoaded) {
+                        // Show a temporary "waiting" message as a single-row adapter
+                        patches.removeAllViews();
                         patches.addView(Category("Save preferences was been enabled. Waiting for game lib to be loaded...\n\nForce load menu may not apply mods instantly. You would need to reactivate them again"));
                         patches.addView(Button(-100, "Force load menu"));
+                        patchesListView.setAdapter(new android.widget.BaseAdapter() {
+                            @Override public int getCount() { return 1; }
+                            @Override public Object getItem(int p) { return null; }
+                            @Override public long getItemId(int p) { return 0; }
+                            @Override public View getView(int p, View cv, ViewGroup vg) { return patches; }
+                        });
                         viewLoaded = true;
                     }
                     handler.postDelayed(this, 600);
                 } else {
-                    patches.removeAllViews();
-                    featureList(getFeatureList(), patches);
+                    // ── KEY CHANGE: lazy adapter instead of all-at-once featureList() ──
+                    patchesListView.setAdapter(
+                        new FeatureListAdapter(FloatingModMenuService.this, getFeatureList()));
+                    autoApplyLastConfig();
                 }
             }
         }, 500);
@@ -2202,7 +2028,7 @@ private void dismissCurrentDialog(){
                 linearLayout.addView(ParsastInfoPanel());
                 break;
             case "playMusic":
-                addButton(linearLayout, featNum, strSplit[1]);
+                linearLayout.addView(addButton(featNum, strSplit[1]));
                 break;
             case "ColorPicker":
                 linearLayout.addView(
@@ -2248,7 +2074,7 @@ private void buildAllCollapseFeatures() {
         configApplied = true;
     }
 }
-private View createModelViewerItem(final int featNum, final String featName, final String list) {
+ View createModelViewerItem(final int featNum, final String featName, final String list) {
     final LinearLayout linearLayout = new LinearLayout(this);
     linearLayout.setOrientation(LinearLayout.VERTICAL);
     linearLayout.setPadding(10, 5, 10, 5);
@@ -2285,7 +2111,7 @@ private boolean isModelViewVisible(View v) {
     Rect r = new Rect();
     return v.getGlobalVisibleRect(r) && r.height() > 50 && r.width() > 50;
 }
-private View createIconSpinner(final int featNum, final String featName, final String list) {
+ View createIconSpinner(final int featNum, final String featName, final String list) {
             LinearLayout linearLayout = new LinearLayout(this);
             linearLayout.setOrientation(LinearLayout.VERTICAL);
             linearLayout.setPadding(10, 5, 10, 5);
@@ -2314,7 +2140,7 @@ private View createIconSpinner(final int featNum, final String featName, final S
             startimage.setImageBitmap(BitmapFactory.decodeByteArray(decode, 0, decode.length));
         }
         }
-    private View ParsastInfoPanel() {
+    View ParsastInfoPanel() {
     textView = new TextView(this);
     GradientDrawable Parsast = new GradientDrawable();
     Parsast.setColor(Color.parseColor("#00000000"));
@@ -2324,43 +2150,53 @@ private View createIconSpinner(final int featNum, final String featName, final S
     textView.setBackground(Parsast);
     textView.setTypeface(exoBold);
     handler = new Handler();
+    // --- Cache static values once (never change per session) ---
+    final String cachedAppName       = getAppName(getApplicationContext());
+    final String cachedAppVersion    = getAppVersion(getApplicationContext());
+    final String cachedAndroidVer    = "Android " + Build.VERSION.RELEASE;
+    final String cachedArch          = Build.SUPPORTED_ABIS[0];
+    final String cachedScreenType    = getScreenType(getApplicationContext());
+    final ActivityManager cachedAM   = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+    final ActivityManager.MemoryInfo cachedMemInfo = new ActivityManager.MemoryInfo();
+    cachedAM.getMemoryInfo(cachedMemInfo);
+    final long cachedTotalRam        = cachedMemInfo.totalMem / (1024 * 1024);
+    final SimpleDateFormat timeFmt   = new SimpleDateFormat("HH:mm:ss", Locale.getDefault());
+    final SimpleDateFormat dateFmt   = new SimpleDateFormat("yyyy-MM-dd", Locale.getDefault());
+    final String cachedStoragePath   = Environment.getDataDirectory().getPath();
+    final IntentFilter batteryFilter = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
+    // -----------------------------------------------------------
     Runnable updateTimeRunnable = new Runnable() {
         @Override
         public void run() {
-            String currentTime = new SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(new Date());
-            String currentDate = new SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(new Date());
-            String packageName = getApplicationContext().getPackageName();
-            String appName = getAppName(getApplicationContext());
-            String appVersion = getAppVersion(getApplicationContext());
-            String buildNumber = getBuildNumber(getApplicationContext());
-            String manufacturer = Build.MANUFACTURER;
-            String model = Build.MODEL;
-            String bootloader = Build.BOOTLOADER; 
-            int apiLevel = Build.VERSION.SDK_INT;
-            String androidVersion = "Android " + Build.VERSION.RELEASE;
-            String architecture = detectArchitecture();
-            String libraryName = "libParsast.so";
-            String screenType = getScreenType(getApplicationContext());
-            ActivityManager activityManager = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
-            ActivityManager.MemoryInfo memoryInfo = new ActivityManager.MemoryInfo();
-            activityManager.getMemoryInfo(memoryInfo);
-            long totalRam = memoryInfo.totalMem / (1024 * 1024); 
-            long availableRam = memoryInfo.availMem / (1024 * 1024); 
-            StatFs statFs = new StatFs(Environment.getDataDirectory().getPath());
+            // Only dynamic values queried each second
+            long nowMs = System.currentTimeMillis();
+            String currentTime = timeFmt.format(nowMs);
+            String currentDate = dateFmt.format(nowMs);
+            cachedAM.getMemoryInfo(cachedMemInfo);  // reuse object, no alloc
+            long availableRam = cachedMemInfo.availMem / (1024 * 1024);
+            StatFs statFs = new StatFs(cachedStoragePath);
             long blockSize = statFs.getBlockSizeLong();
-            long totalStorage = statFs.getBlockCountLong() * blockSize / (1024 * 1024); 
-            long availableStorage = statFs.getAvailableBlocksLong() * blockSize / (1024 * 1024); 
-            long uptimeMillis = SystemClock.elapsedRealtime();
-            long uptimeSeconds = uptimeMillis / 1000;
+            long totalStorage = statFs.getBlockCountLong() * blockSize / (1024 * 1024);
+            long availableStorage = statFs.getAvailableBlocksLong() * blockSize / (1024 * 1024);
+            long uptimeSeconds = SystemClock.elapsedRealtime() / 1000;
             long hours = uptimeSeconds / 3600;
             long minutes = (uptimeSeconds % 3600) / 60;
             long seconds = uptimeSeconds % 60;
-            IntentFilter ifilter = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
-            Intent batteryStatus = getApplicationContext().registerReceiver(null, ifilter);
+            Intent batteryStatus = getApplicationContext().registerReceiver(null, batteryFilter);
             if (batteryStatus != null) {
                 int level = batteryStatus.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
-                String displayText = String.format("Application Name: %s\nVersion: %s\n🗓️ DATE: %s 📅\n🕡 TIME: %s 🕡\n🔋 Battery: %d%% 🔋\n🤖 Android Version: %s 🤖\nRAM Total: %d MB\nRAM Available: %d MB\nStorage Total: %d MB\nStorage Available: %d MB\n🎮 Uptime: %02d:%02d:%02d 🎮",
-                    appName, appVersion, currentDate, currentTime, level, androidVersion, totalRam, availableRam, totalStorage, availableStorage, hours, minutes, seconds);
+                String displayText = String.format(
+                    "Application Name: %s\nVersion: %s\n\uD83D\uDDD3\uFE0F DATE: %s \uD83D\uDCC5\n" +
+                    "\uD83D\uDD61 TIME: %s \uD83D\uDD61\n\uD83D\uDD0B Battery: %d%% \uD83D\uDD0B\n" +
+                    "\uD83E\uDD16 Android Version: %s \uD83E\uDD16\n" +
+                    "RAM Total: %d MB\nRAM Available: %d MB\n" +
+                    "Storage Total: %d MB\nStorage Available: %d MB\n" +
+                    "\uD83C\uDFAE Uptime: %02d:%02d:%02d \uD83C\uDFAE",
+                    cachedAppName, cachedAppVersion, currentDate, currentTime,
+                    level, cachedAndroidVer,
+                    cachedTotalRam, availableRam,
+                    totalStorage, availableStorage,
+                    hours, minutes, seconds);
                 textView.setText(displayText);
             } else {
                 textView.setText("Battery status unavailable");
@@ -2421,7 +2257,7 @@ public String getAppName(Context context) {
     }
     return (String) (applicationInfo != null ? packageManager.getApplicationLabel(applicationInfo) : "Unknown");
 }
-    private View Switch(final int featNum, final String featName, boolean swiOn) {
+    View Switch(final int featNum, final String featName, boolean swiOn) {
         final Switch switchR = new Switch(this);
         final GradientDrawable GD_THUMB_ON = new GradientDrawable();
         GD_THUMB_ON.setSize(dp(20),dp(20));
@@ -2471,7 +2307,7 @@ public String getAppName(Context context) {
                         break;
                     case -3:
                         Preferences.isExpanded = bool;
-                        scrollView.setLayoutParams(bool ? scrlLLExpanded : scrlLL);
+                        menuContent.setLayoutParams(bool ? scrlLLExpanded : scrlLL);
                         break;
                 }
             }
@@ -2494,7 +2330,7 @@ public String getAppName(Context context) {
             });
         }
     }   
-    private View SeekBar(final int featNum, final String featName, final int min, int max) {
+    View SeekBar(final int featNum, final String featName, final int min, int max) {
     int loadedProg = Preferences.loadPrefInt(featName, featNum);
     LinearLayout linearLayout = new LinearLayout(this);
     linearLayout.setPadding(10, 5, 0, 5);
@@ -2755,7 +2591,7 @@ public String getAppName(Context context) {
     }
 }
     }}
-    private View Button(final int featNum, final String featName) {
+    View Button(final int featNum, final String featName) {
         final Button button = new Button(this);
         LinearLayout.LayoutParams layoutParams = new LinearLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT);
         layoutParams.setMargins(dp(5),dp(2),dp(5),dp(2));
@@ -2789,8 +2625,8 @@ public String getAppName(Context context) {
                         Logcat.Clear(getApplicationContext());
                         break;
                     case -6:
-                        scrollView.removeView(mSettings);
-                        scrollView.addView(patches);
+                        settingsScrollView.setVisibility(View.GONE);
+                        patchesListView.setVisibility(View.VISIBLE);
                         break;
                     case -100:
                         stopChecking = true;
@@ -2800,7 +2636,20 @@ public String getAppName(Context context) {
                         dlg.show();
                         break;   
                     case 509:
-                        showConfigSelectorDialog();
+                        ConfigManagerDialog cmdlg = new ConfigManagerDialog(FloatingModMenuService.this, configManager);
+                        cmdlg.setOnConfigSelectedListener(new ConfigManagerDialog.OnConfigSelectedListener() {
+                            public void onConfigSelected(String name, ConfigManager.ConfigData data) {
+                                activeConfig = name;
+                                applyConfig(data.features);
+                            }
+                            public void onConfigDeleted(String name) {
+                                if (name.equals(activeConfig)) {
+                                    activeConfig = null;
+                                    configManager.setLastUsed(null);
+                                }
+                            }
+                        });
+                        cmdlg.show();
                         break;     
                 }
                 Preferences.changeFeatureInt(featName, featNum, 0);
@@ -2808,7 +2657,7 @@ public String getAppName(Context context) {
         });
         return button;
     }
-    private View ButtonLink(final String featName, final String url) {
+    View ButtonLink(final String featName, final String url) {
         final Button button = new Button(this);
         LinearLayout.LayoutParams layoutParams = new LinearLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT);
         layoutParams.setMargins(dp(5),dp(2),dp(5),dp(2));
@@ -2842,7 +2691,7 @@ public String getAppName(Context context) {
         });
         return button;
     }
-    private View ButtonOnOff(final int featNum, String featName, boolean switchedOn) {
+    View ButtonOnOff(final int featNum, String featName, boolean switchedOn) {
         final Button button = new Button(this);
         LinearLayout.LayoutParams layoutParams = new LinearLayout.LayoutParams(MATCH_PARENT,MATCH_PARENT);
         layoutParams.setMargins(dp(5),dp(2),dp(5),dp(2));
@@ -2902,7 +2751,7 @@ public String getAppName(Context context) {
         });
         return button;
     }
-    private View Spinner(final int featNum, final String featName, final String list) {
+    View Spinner(final int featNum, final String featName, final String list) {
         Log.d(TAG, "spinner " + featNum + " " + featName + " " + list);
         final List<String> lists = new LinkedList<>(Arrays.asList(list.split(",")));
         LinearLayout mainLayout = new LinearLayout(this);
@@ -2915,7 +2764,7 @@ public String getAppName(Context context) {
         mainLayout.setBackgroundColor(Color.TRANSPARENT);
         mainLayout.setLayoutParams(mainLayoutParams);
         RelativeLayout relativeLayout = new RelativeLayout(this);
-        int height = (int) (dp(25) * getResources().getDisplayMetrics().density);
+        int height = (featNum == 407) ? dp(45) : (int) (dp(25) * getResources().getDisplayMetrics().density);
         LinearLayout.LayoutParams relativeLayoutParams = new LinearLayout.LayoutParams(
             0, 
             height,
@@ -2928,16 +2777,29 @@ public String getAppName(Context context) {
         gradientDrawable.setStroke(5, Color.BLACK);
         relativeLayout.setBackground(gradientDrawable);
         relativeLayout.setLayoutParams(relativeLayoutParams);
+        final LinearLayout selectedItemContainer = new LinearLayout(this);
+        selectedItemContainer.setOrientation(LinearLayout.HORIZONTAL);
+        selectedItemContainer.setGravity(Gravity.CENTER);
+        
+        final ImageView selectedItemIcon = new ImageView(this);
+        LinearLayout.LayoutParams iconParams = new LinearLayout.LayoutParams(dp(32), dp(32));
+        iconParams.rightMargin = dp(6);
+        selectedItemIcon.setLayoutParams(iconParams);
+        selectedItemIcon.setVisibility(View.GONE);
+        
         final TextView selectedItemView = new TextView(this);
         selectedItemView.setId(View.generateViewId());
         selectedItemView.setTextColor(Color.parseColor("#FF5000FF")); 
         selectedItemView.setTextSize(18);  
-        selectedItemView.setGravity(Gravity.CENTER);
         selectedItemView.setTypeface(exoBold);
-        RelativeLayout.LayoutParams textViewParams = new RelativeLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT);
-        textViewParams.addRule(RelativeLayout.CENTER_IN_PARENT);
-        selectedItemView.setLayoutParams(textViewParams);
-        relativeLayout.addView(selectedItemView);
+        
+        selectedItemContainer.addView(selectedItemIcon);
+        selectedItemContainer.addView(selectedItemView);
+        
+        RelativeLayout.LayoutParams containerParams = new RelativeLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT);
+        containerParams.addRule(RelativeLayout.CENTER_IN_PARENT);
+        selectedItemContainer.setLayoutParams(containerParams);
+        relativeLayout.addView(selectedItemContainer);
         final Spinner spinner = new Spinner(this, Spinner.MODE_DROPDOWN);
         spinner.setId(View.generateViewId());
         RelativeLayout.LayoutParams spinnerParams = new RelativeLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT);
@@ -2951,16 +2813,36 @@ public String getAppName(Context context) {
             layout.setLayoutParams(new ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             layout.setPadding(dp(12), dp(8), dp(12), dp(8));
+            
+            LinearLayout contentLayout = new LinearLayout(getContext());
+            contentLayout.setOrientation(LinearLayout.HORIZONTAL);
+            contentLayout.setGravity(Gravity.CENTER_VERTICAL);
+            RelativeLayout.LayoutParams contentParams = new RelativeLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            contentParams.addRule(RelativeLayout.ALIGN_PARENT_START);
+            contentParams.addRule(RelativeLayout.CENTER_VERTICAL);
+            contentLayout.setLayoutParams(contentParams);
+
+            if (featNum == 407) {
+                ImageView iconView = new ImageView(getContext());
+                String cityName = lists.get(position);
+                Drawable icon = getCityIconDrawable(cityName);
+                if (icon != null) {
+                    iconView.setImageDrawable(icon);
+                    LinearLayout.LayoutParams iconParams = new LinearLayout.LayoutParams(dp(32), dp(32));
+                    iconParams.rightMargin = dp(10);
+                    iconView.setLayoutParams(iconParams);
+                    contentLayout.addView(iconView);
+                }
+            }
+
             TextView label = new TextView(getContext());
             label.setText(lists.get(position));
             label.setTextColor(Color.BLACK);
             label.setTextSize(16f);
             label.setTypeface(Typeface.createFromAsset(getAssets(), "annette/Fonts/TitanOne-Regular.ttf"));
-            RelativeLayout.LayoutParams labelParams = new RelativeLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            labelParams.addRule(RelativeLayout.ALIGN_PARENT_START);
-            labelParams.addRule(RelativeLayout.CENTER_VERTICAL);
-            label.setLayoutParams(labelParams);
+            contentLayout.addView(label);
+
             TextView checkmark = new TextView(getContext());
             checkmark.setText("✓");
             checkmark.setTextColor(Color.parseColor("#FF5000FF"));
@@ -2971,19 +2853,30 @@ public String getAppName(Context context) {
             checkParams.addRule(RelativeLayout.ALIGN_PARENT_END);
             checkParams.addRule(RelativeLayout.CENTER_VERTICAL);
             checkmark.setLayoutParams(checkParams);
-            layout.addView(label);
+            
+            layout.addView(contentLayout);
             layout.addView(checkmark);
             return layout;
         }
     };
-        spinner.setAdapter(aa);
-        spinner.setSelection(Preferences.loadPrefInt(featName, featNum));
         spinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
         @Override
         public void onItemSelected(AdapterView<?> parentView, View selectedItemViewSpinner, int position, long id) {
             Preferences.changeFeatureInt(spinner.getSelectedItem().toString(), featNum, position);
             ((TextView) parentView.getChildAt(0)).setTextColor(Color.TRANSPARENT); 
-            selectedItemView.setText(spinner.getSelectedItem().toString());
+            String selectedText = spinner.getSelectedItem().toString();
+            selectedItemView.setText(selectedText);
+            if (featNum == 407) {
+                Drawable icon = getCityIconDrawable(selectedText);
+                if (icon != null) {
+                    selectedItemIcon.setImageDrawable(icon);
+                    selectedItemIcon.setVisibility(View.VISIBLE);
+                } else {
+                    selectedItemIcon.setVisibility(View.GONE);
+                }
+            } else {
+                selectedItemIcon.setVisibility(View.GONE);
+            }
         if (featNum == 409 && glView != null) {
             glView.setHandsType(position); 
         }
@@ -2992,7 +2885,8 @@ public String getAppName(Context context) {
     public void onNothingSelected(AdapterView<?> parent) {
     }
 });
-        selectedItemView.setText(lists.get(spinner.getSelectedItemPosition()));
+        spinner.setAdapter(aa);
+        spinner.setSelection(Preferences.loadPrefInt(featName, featNum));
         int buttonWidth = (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 50, getResources().getDisplayMetrics());
         int buttonHeight = (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 50, getResources().getDisplayMetrics());
         byte[] leftBg = Base64.decode(lLeft(), Base64.DEFAULT);
@@ -3007,7 +2901,6 @@ public String getAppName(Context context) {
                     int currentPosition = spinner.getSelectedItemPosition();
                     if (currentPosition > 0) {
                         spinner.setSelection(currentPosition - 1);
-                        selectedItemView.setText(lists.get(spinner.getSelectedItemPosition()));
                     }
                 }
             });
@@ -3023,7 +2916,6 @@ public String getAppName(Context context) {
                     int currentPosition = spinner.getSelectedItemPosition();
                     if (currentPosition < lists.size() - 1) {
                         spinner.setSelection(currentPosition + 1);
-                        selectedItemView.setText(lists.get(spinner.getSelectedItemPosition()));
                     }
                 }
             });
@@ -3033,7 +2925,113 @@ public String getAppName(Context context) {
         mainLayout.addView(rightButton);
         return mainLayout;
     }
-    private View InputText(final int featNum, final String featName) {
+
+    private Drawable getCityIconDrawable(String cityName) {
+        if (cityIconCache.containsKey(cityName)) {
+            return cityIconCache.get(cityName);
+        }
+        String base = "annette/Icons/city/";
+        String filename = null;
+        switch (cityName) {
+            case "Marrakesh": filename = "Marrakesh_City_Icon.png"; break;
+            case "Seoul 2019": filename = "SubwaySurfersSeoulOfficialCityIcon.png"; break;
+            case "Amsterdam": filename = "Amsterdam_City_Icon.png"; break;
+            case "Barcelona": filename = "Barcelona2022CityIcon.png"; break;
+            case "Berlin": filename = "BerlinCityIcon.png"; break;
+            case "Copenhagen": filename = "Copenhagen_2023_City_Icon.png"; break;
+            case "Copenhagen Viking": filename = "CopenhagenViking2021CityIcon.png"; break;
+            case "Copenhagen Superrunner": filename = "CopenhagenSuperRunner_2022_City_Icon.png"; break;
+            case "Monaco": filename = "Monaco2022CityIcon.png"; break;
+            case "Zurich": filename = "ZurichCityIcon.png"; break;
+            case "Miami": filename = "SubwaySurfersMiami2020CityIcon.png"; break;
+            case "Moscow": filename = "Moscow_City_Icon.png"; break;
+            case "Rio": filename = "Rio2023CityIcon.png"; break;
+            case "San Francisco": filename = "San_Francisco_City_Icon.png"; break;
+            case "Sydney": filename = "Sydney2024CityIcon.png"; break;
+            case "The North Pole": filename = "NorthPole2021CityIcon.png"; break;
+            case "Tokyo": filename = "Tokyo_City_Icon.png"; break;
+            case "Bali": filename = "Bali_City_Icon.png"; break;
+            case "Arabia": filename = "Arabia_City_Icon.png"; break;
+            case "Bangkok": filename = "Bangkok_City_Icon.png"; break;
+            case "Buenos Aires": filename = "Buenos_Aires_City_Icon.png"; break;
+            case "Cairo": filename = "Cairo2022CityIcon.png"; break;
+            case "Chicago": filename = "Chicago_City_Icon.png"; break;
+            case "Hawaii": filename = "Hawaii_City_Icon.png"; break;
+            case "Hong Kong": filename = "Hong_Kong_City_Icon.png"; break;
+            case "Iceland": filename = "Iceland_City_Icon.png"; break;
+            case "Peru": filename = "Peru_City_Icon.png"; break;
+            case "Beijing": filename = "BeijingCityIcon.png"; break;
+            case "Houston": filename = "Houston2021CityIcon.png"; break;
+            case "St. Petersburg": filename = "SaintPetersburgCityIcon.png"; break;
+            case "Edinburgh": filename = "EdinburghCityIcon.png"; break;
+            case "Little Rock": filename = "LittleRockCityIcon.png"; break;
+            case "Miami NFL": filename = "SubwaySurfersMiami2020CityIcon.png"; break;
+            case "Sky City": filename = "SkyCityGraffiti.png"; break;
+            case "Cambridge Halloween": filename = "CambridgeCityIcon.png"; break;
+            case "Seattle": filename = "SeattleCityIcon.png"; break;
+            case "Space Station": filename = "SpaceStationCityIcon.png"; break;
+            case "Journey to the East": filename = "JourneyToTheEastCityIcon.png"; break;
+            case "Oxford": filename = "OxfordCityIcon.png"; break;
+            case "Mumbai": filename = "MumbaiCityIcon.png"; break;
+            case "New York": filename = "New_York_City_Icon.png"; break;
+            case "New York Play2Plant": filename = "Header_image_playtoplant.png"; break;
+            case "Paris": filename = "Paris2021CityIcon.png"; break;
+            case "Changan": filename = "Chang%27an_City_Icon.png"; break;
+            case "Venice Beach": filename = "Venice_Beach_City_Icon.png"; break;
+            case "Las Vegas": filename = "LasVegas_City_Icon.png"; break;
+            case "Subway Classic": filename = "Classic2024CityIcon.png"; break;
+            case "Vancouver Spring": filename = "Vancouver2022CityIcon.png"; break;
+            case "Lunar New Year": filename = "LunarNewYear_City_Icon.png"; break;
+            case "Subway City": filename = "SubwayCityCityIcon.png"; break;
+            case "Greece": filename = "SubwaySurfersGreeceCityIcon.png"; break;
+            case "Shenzhen": filename = "SubwaySurfersShenzhenCityIcon.png"; break;
+        }
+        if (filename == null) {
+            return null;
+        }
+        try {
+            InputStream is = getAssets().open(base + filename);
+            BitmapFactory.Options options = new BitmapFactory.Options();
+            options.inJustDecodeBounds = true;
+            BitmapFactory.decodeStream(is, null, options);
+            is.close();
+            
+            int targetSize = (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 32, getResources().getDisplayMetrics());
+            options.inSampleSize = calculateInSampleSize(options, targetSize, targetSize);
+            options.inJustDecodeBounds = false;
+            
+            is = getAssets().open(base + filename);
+            Bitmap bitmap = BitmapFactory.decodeStream(is, null, options);
+            is.close();
+
+            if (bitmap != null) {
+                Bitmap resized = Bitmap.createScaledBitmap(bitmap, targetSize, targetSize, true);
+                BitmapDrawable drawable = new BitmapDrawable(getResources(), resized);
+                drawable.setFilterBitmap(true);
+                drawable.setAntiAlias(true);
+                cityIconCache.put(cityName, drawable);
+                return drawable;
+            }
+        } catch (IOException e) {
+            Log.e(TAG, "Error loading icon for " + cityName + ": " + e.getMessage());
+        }
+        return null;
+    }
+
+    private int calculateInSampleSize(BitmapFactory.Options options, int reqWidth, int reqHeight) {
+        final int height = options.outHeight;
+        final int width = options.outWidth;
+        int inSampleSize = 1;
+        if (height > reqHeight || width > reqWidth) {
+            final int halfHeight = height / 2;
+            final int halfWidth = width / 2;
+            while ((halfHeight / inSampleSize) >= reqHeight && (halfWidth / inSampleSize) >= reqWidth) {
+                inSampleSize *= 2;
+            }
+        }
+        return inSampleSize;
+    }
+    View InputText(final int featNum, final String featName) {
         final EditTextString edittextstring = new EditTextString();
         final Context context = this;
         LinearLayout linearLayout = new LinearLayout(this);
@@ -3155,7 +3153,7 @@ public String getAppName(Context context) {
         linearLayout.addView(button);
         return linearLayout;
     }
-    private View FloatField(final int featNum, final String featName, final boolean numOnly, final int maxValue) {
+    View FloatField(final int featNum, final String featName, final boolean numOnly, final int maxValue) {
         final Context context = this;
         final EditTextNum edittextnum = new EditTextNum();
         edittextnum.setNum(0.0f);
@@ -3313,7 +3311,7 @@ public String getAppName(Context context) {
         relativeLayout2.addView(button2);
         return relativeLayout2;
     }
-    private View InputValue(final int featNum, final String featName, final int maxValue) {
+    View InputValue(final int featNum, final String featName, final int maxValue) {
         final Context context = this;
         final EditTextNum edittextnum = new EditTextNum();
         edittextnum.setNum(0);
@@ -3478,7 +3476,7 @@ public String getAppName(Context context) {
         cb.setEnabled(enabled);
         cb.setAlpha(enabled ? 1.0f : 0.4f);
     }
-    private View CheckBox(final int featNum, final String featName, boolean switchedOn, final String featInfo, boolean IsInfoEnabled) {
+    View CheckBox(final int featNum, final String featName, boolean switchedOn, final String featInfo, boolean IsInfoEnabled) {
     final CheckBox checkBox = new CheckBox(this);
     featureCheckBoxes.put(featNum, checkBox);
     LinearLayout linearLayout = new LinearLayout(this);
@@ -4347,7 +4345,7 @@ case 394:
     linearLayout.addView(checkBox);
     return linearLayout;
 }
-    private View RadioButton(final int featNum, String featName, final String list) {
+    View RadioButton(final int featNum, String featName, final String list) {
     final List<String> lists = new LinkedList<>(Arrays.asList(list.split(",")));
     final TextView textView = new TextView(this);
     textView.setText(Html.fromHtml("<font color=white>➢ " + featName + "</font><br/><font color='#FF00FF'>╰╴( ? )"));
@@ -4465,7 +4463,45 @@ case 394:
     collapse.addView(collapseSub);
     linLayout.addView(collapse);
 }
-    private View Category(String text) {
+    /**
+     * Returns a standalone Collapse header View for use with FeatureListAdapter.
+     * When tapped, calls onToggle.run() so the adapter can expand/collapse inline.
+     */
+    View CollapseHeader(final String text, final boolean expanded, final Runnable onToggle) {
+        LinearLayout.LayoutParams lp =
+                new LinearLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT);
+        lp.setMargins(dp(5), dp(2), dp(5), dp(2));
+        LinearLayout wrapper = new LinearLayout(this);
+        wrapper.setLayoutParams(lp);
+        wrapper.setVerticalGravity(Gravity.CENTER);
+        wrapper.setOrientation(LinearLayout.VERTICAL);
+        final GradientDrawable gd = new GradientDrawable();
+        gd.setColor(Color.parseColor("#20000000"));
+        gd.setCornerRadius(dp(10));
+        gd.setStroke(dp(2), expanded
+                ? Color.parseColor("#FF00FFFF")
+                : Color.parseColor("#FFFF00FF"));
+        wrapper.setBackgroundDrawable(gd);
+        final Button header = new Button(this);
+        header.setText((expanded ? "\u25b3 " : "\u25bd ") + text
+                + (expanded ? " \u25b3" : " \u25bd"));
+        header.setBackgroundColor(Color.TRANSPARENT);
+        header.setGravity(Gravity.CENTER);
+        header.setTextColor(Color.WHITE);
+        header.setTextSize(12.5f);
+        header.setSingleLine(true);
+        header.setShadowLayer(dp(12), dp(1), dp(1), Color.parseColor("#FF000000"));
+        header.setPadding(dp(0), dp(3), dp(0), dp(3));
+        header.setTypeface(exoBold);
+        header.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (onToggle != null) onToggle.run();
+            }
+        });
+        wrapper.addView(header);
+        return wrapper;
+    }
+    View Category(String text) {
         int upColor = Color.parseColor("#90FF00FF");
         int downColor = Color.parseColor("#9000FFFF");
         TextView textView = new TextView(this);
@@ -4486,7 +4522,7 @@ case 394:
         textView.setTypeface(exoBold);
         return textView;
     }
-    private View RichTextView(String text) {
+    View RichTextView(String text) {
         TextView textView = new TextView(this);
         textView.setText(Html.fromHtml(text));
         textView.setTextColor(TEXT_COLOR_2);
@@ -4494,7 +4530,7 @@ case 394:
         textView.setTypeface(exoBold);
         return textView;
     }
-    private View RichWebView(String text) {
+    View RichWebView(String text) {
         WebView wView = new WebView(this);
         wView.loadData(text, "text/html", "utf-8");
         wView.setBackgroundColor(0x00000000); 
@@ -4502,9 +4538,11 @@ case 394:
         wView.getSettings().setAppCacheEnabled(false);
         return wView;
     }
-    private void addButton(final LinearLayout linearLayout, final int featNum, final String featName) {
-    linLayout = linearLayout;
-    final Button button = new Button(linearLayout.getContext());
+    View addButton(final int featNum, final String featName) {
+    final LinearLayout rowContainer = new LinearLayout(this);
+    rowContainer.setOrientation(LinearLayout.VERTICAL);
+    
+    final Button button = new Button(this);
     LinearLayout.LayoutParams layoutParams = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
     layoutParams.setMargins(7, 5, 7, 5);
     button.setLayoutParams(layoutParams);
@@ -4517,43 +4555,49 @@ case 394:
     background.setStroke(dp(2), Color.parseColor("#FF5000FF"));
     background.setCornerRadius(dp(10));
     button.setBackground(background);
+    
     button.setOnClickListener(new View.OnClickListener() {
         @Override
         public void onClick(View v) {
-            removeSeekBarsIfExists();
-            seekBar = new SeekBar(linearLayout.getContext());
+            removeSeekBarsIfExists(rowContainer);
+            
+            final SeekBar sb = new SeekBar(getContext);
             LinearLayout.LayoutParams seekBarParams = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
             seekBarParams.setMargins(0, 10, 0, 0);
-            seekBar.setLayoutParams(seekBarParams);
-            seekBar.setMax(100);
-            int index = linLayout.indexOfChild(button);
-            linLayout.addView(seekBar, index + 1);
-            final TextView progressText = new TextView(linearLayout.getContext());
+            sb.setLayoutParams(seekBarParams);
+            sb.setMax(100);
+            rowContainer.addView(sb);
+            
+            final TextView progressText = new TextView(getContext);
             LinearLayout.LayoutParams progressTextParams = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
             progressTextParams.setMargins(0, 5, 0, 0);
             progressText.setLayoutParams(progressTextParams);
             progressText.setTextColor(Color.WHITE);
             progressText.setText("0:00");
-            linLayout.addView(progressText, index + 2);
-            speedSeekBar = new SeekBar(linearLayout.getContext());
+            rowContainer.addView(progressText);
+            
+            final SeekBar ssb = new SeekBar(getContext);
             LinearLayout.LayoutParams speedSeekBarParams = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
             speedSeekBarParams.setMargins(0, 10, 0, 0);
-            speedSeekBar.setLayoutParams(speedSeekBarParams);
-            speedSeekBar.setMax(4);
-            linLayout.addView(speedSeekBar, index + 3);
-            speedLabel = new TextView(linearLayout.getContext());
+            ssb.setLayoutParams(speedSeekBarParams);
+            ssb.setMax(4);
+            rowContainer.addView(ssb);
+            
+            final TextView sl = new TextView(getContext);
             LinearLayout.LayoutParams labelParams = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
             labelParams.setMargins(0, 5, 0, 0);
-            speedLabel.setLayoutParams(labelParams);
-            speedLabel.setTextColor(Color.WHITE);
-            speedLabel.setText("Speed: 1x");
-            linLayout.addView(speedLabel, index + 4);
-            playMusic(featNum, featName, progressText);
+            sl.setLayoutParams(labelParams);
+            sl.setTextColor(Color.WHITE);
+            sl.setText("Speed: 1x");
+            rowContainer.addView(sl);
+            
+            playMusic(featNum, featName, progressText, sb, ssb, sl);
         }
     });
-    linLayout.addView(button);
+    rowContainer.addView(button);
+    return rowContainer;
 }
-private void playMusic(final int featNum, final String featName, final TextView progressText) {
+private void playMusic(final int featNum, final String featName, final TextView progressText, final SeekBar seekBar, final SeekBar speedSeekBar, final TextView speedLabel) {
     if (mediaPlayer != null) {
         mediaPlayer.stop();
         mediaPlayer.release();
@@ -4562,7 +4606,7 @@ private void playMusic(final int featNum, final String featName, final TextView 
     mediaPlayer = new MediaPlayer();
     try {
         String fileName = getFileNameForFeatNum(featNum);
-        AssetFileDescriptor afd = linLayout.getContext().getAssets().openFd("annette/Sounds/" + fileName);    
+        AssetFileDescriptor afd = getAssets().openFd("annette/Sounds/" + fileName);    
         mediaPlayer.setDataSource(afd.getFileDescriptor(), afd.getStartOffset(), afd.getLength());
         afd.close();
         mediaPlayer.prepare();
@@ -4598,7 +4642,7 @@ private void playMusic(final int featNum, final String featName, final TextView 
     speedSeekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
         @Override
         public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
-            float speedMultiplier = 0;
+            float speedMultiplier = 1.0f;
             switch (progress) {
                 case 0:
                     speedMultiplier = 1.0f;
@@ -4626,7 +4670,9 @@ private void playMusic(final int featNum, final String featName, final TextView 
                     break;
             }
             if (mediaPlayer != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                mediaPlayer.setPlaybackParams(mediaPlayer.getPlaybackParams().setSpeed(speedMultiplier));
+                try {
+                    mediaPlayer.setPlaybackParams(mediaPlayer.getPlaybackParams().setSpeed(speedMultiplier));
+                } catch (Exception e) {}
             }
         }
         @Override
@@ -4651,15 +4697,15 @@ private void playMusic(final int featNum, final String featName, final TextView 
     }, 1);
     Preferences.changeFeatureInt(featName, featNum, 0);
 }
-private void removeSeekBarsIfExists() {
-    if (linLayout == null) {
+private void removeSeekBarsIfExists(LinearLayout container) {
+    if (container == null) {
         return;
     }
-    for (int i = linLayout.getChildCount() - 1; i >= 0; i--) {
-        View child = linLayout.getChildAt(i);
+    for (int i = container.getChildCount() - 1; i >= 0; i--) {
+        View child = container.getChildAt(i);
         if (child instanceof SeekBar || child instanceof TextView) {
             if (!(child instanceof Button)) {
-                linLayout.removeView(child);
+                container.removeView(child);
             }
         }
     }
@@ -4786,11 +4832,10 @@ private String getFileNameForFeatNum(int featNum) {
         return null;
     }
     private class AnimatedMeshDrawable extends Drawable {
-    private Paint paint;
+    private final Paint paint;
     private int width;
     private int height;
-    private float meshSize = 30f;
-    private float lineWidth = 0.5f;
+    private final float lineWidth = 0.5f;
     private float animationOffset = 0f;
     private Path roundedRectPath;
     private static final int DOT_COUNT = 36;
@@ -4798,19 +4843,27 @@ private String getFileNameForFeatNum(int featNum) {
     private static final float MAX_DISTANCE_SQ = MAX_DISTANCE * MAX_DISTANCE;
     private static final float DOT_RADIUS = 2f;
     private static final int MAX_ALPHA = 60;
-    private static final float DOT_SPEED = 60f;        
-    private static final float ANIMATION_SPEED = 30f;  
+    private static final float DOT_SPEED = 60f;
+    private static final float ANIMATION_SPEED = 30f;
     private final List<Dot> dots = new ArrayList<>(DOT_COUNT);
     private final Choreographer choreographer = Choreographer.getInstance();
-    private boolean running = true;
+    private boolean running = false;
     private boolean started = false;
     private boolean dotsInitialized = false;
     private long lastFrameTimeNanos = 0;
+    // 30fps throttle: skip every other Choreographer frame (display runs at 60fps)
+    private boolean skipFrame = false;
     private final Choreographer.FrameCallback frameCallback =
             new Choreographer.FrameCallback() {
                 @Override
                 public void doFrame(long frameTimeNanos) {
                     if (!running || !started) return;
+                    // Throttle to ~30fps by skipping every other frame
+                    skipFrame = !skipFrame;
+                    if (skipFrame) {
+                        choreographer.postFrameCallback(this);
+                        return;
+                    }
                     if (lastFrameTimeNanos == 0) {
                         lastFrameTimeNanos = frameTimeNanos;
                         choreographer.postFrameCallback(this);
@@ -4844,9 +4897,22 @@ private String getFileNameForFeatNum(int featNum) {
             dots.add(dot);
         }
     }
+    /** Called when menu becomes visible — starts the Choreographer loop. */
+    public void startAnimation() {
+        if (running) return;
+        running = true;
+        skipFrame = false;
+        if (started) {
+            lastFrameTimeNanos = 0;
+            choreographer.postFrameCallback(frameCallback);
+        } else {
+            startIfReady();
+        }
+    }
     private void startIfReady() {
         if (!started && width > 0 && height > 0) {
             started = true;
+            running = true;
             lastFrameTimeNanos = 0;
             choreographer.postFrameCallback(frameCallback);
         }
@@ -4893,8 +4959,10 @@ private String getFileNameForFeatNum(int featNum) {
         }
         startIfReady();
         initializeDotsIfNeeded();
+        if (roundedRectPath == null) return;
         canvas.save();
         canvas.clipPath(roundedRectPath);
+        paint.setAlpha(MAX_ALPHA);
         for (int i = 0; i < DOT_COUNT; i++) {
             Dot d = dots.get(i);
             canvas.drawCircle(d.x, d.y, DOT_RADIUS, paint);
@@ -4945,6 +5013,7 @@ private String getFileNameForFeatNum(int featNum) {
     public int getOpacity() {
         return PixelFormat.TRANSLUCENT;
     }
+    /** Called when menu is hidden — stops the Choreographer loop. Zero CPU when collapsed. */
     public void stopAnimation() {
         running = false;
         started = false;
@@ -4952,7 +5021,7 @@ private String getFileNameForFeatNum(int featNum) {
         choreographer.removeFrameCallback(frameCallback);
     }
 }
-    private View ColorPicker(final int featNum, final String featName, final int alpha, final int red, final int green, final int blue) {
+    View ColorPicker(final int featNum, final String featName, final int alpha, final int red, final int green, final int blue) {
     final Context context = this;
         LinearLayout linearLayout = new LinearLayout(this);
         LinearLayout.LayoutParams layoutParams = new LinearLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT);
@@ -5163,8 +5232,11 @@ private String getFileNameForFeatNum(int featNum) {
         }
     }
     private void updateMenuFeatureBackground() {
-        if (scrollView != null) {
-            scrollView.setBackgroundColor(MENU_FEATURE_BG_COLOR);
+        if (menuContent != null) {
+            menuContent.setBackgroundColor(MENU_FEATURE_BG_COLOR);
+        }
+        if (patchesListView != null) {
+            patchesListView.setBackgroundColor(MENU_FEATURE_BG_COLOR);
         }
     }    
 }

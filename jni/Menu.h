@@ -91,21 +91,17 @@ iconValid = true;
 
 JNIEXPORT jstring JNICALL
 Java_meina_ai_modmenu_FloatingModMenuService_IconWebViewData(JNIEnv *env, jobject thiz) {
-iconValid = true;
+    iconValid = true;
 
     //WebView support GIF animation. Upload your image or GIF on imgur.com or other sites
 
-    // From internet (Requires android.permission.INTERNET)
+// From internet (Requires android.permission.INTERNET)
     // return env->NewStringUTF(OBFUSCATE("https://i.imgur.com/SujJ85j.gif"));
 
-    // Base64 html:
-    // return env->NewStringUTF("data:image/png;base64, <encoded base64 here>");
-
     // To disable it, return NULL. It will use normal image above:
-    // return NULL
+    return NULL;
 
     //return env->NewStringUTF(OBFUSCATE_KEY("https://i.imgur.com/SujJ85j.gif", 'u'));
-    return NULL;
 }
 
 JNIEXPORT jobjectArray JNICALL

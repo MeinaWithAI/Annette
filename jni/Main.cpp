@@ -41,24 +41,39 @@
 PoisonModzEsp es;
 #define targetLibName OBFUSCATE("libil2cpp.so")
 bool chams, shading, wireframe, glow, outline, rainbow = false;
-struct MacrobotAction {
-    double timestamp;
-    std::string actionName;
+struct MacroBotInput {
+    uint32_t frame;
+    uint8_t action; // 0=Jump, 1=Dive, 2=Left, 3=Right, 4=Hoverboard
 };
-static std::vector<MacrobotAction> MacrobotActions;
-static double RealElapsedTime = 0.0;
-static double RecordedTimeScale = 1.0;
-static size_t PlaybackIndex = 0;
-static bool wasRecordingLastFrame = false;
-static bool wasPlayingLastFrame  = false;
-static double lastElapsedRunTime  = 0.0;
-static double PrevPlaybackTime = 0.0;
-struct MacrobotFrame {
-    double timestamp;
+struct MacroBotSnapshot {
+    uint32_t frame;
     Vector3 position;
     Quaternion rotation;
 };
-std::vector<MacrobotFrame> MacrobotFrames;
+static std::vector<MacroBotInput> MacroBotInputs;
+static std::vector<MacroBotSnapshot> MacroBotSnapshots;
+static uint32_t MacroBotFrameCounter = 0;
+static uint32_t MacroBotTotalFrames = 0;
+static size_t MacroBotPlaybackInputIdx = 0;
+static size_t MacroBotPlaybackSnapIdx = 0;
+static bool wasRecordingLastFrame = false;
+static bool wasPlayingLastFrame  = false;
+static double lastElapsedRunTime  = 0.0;
+static int MacroBotRecordedSeed = 0;
+static const float MacroBotFixedDt = 1.0f / 60.0f;
+static float MacroBotDriftAmount = 0.0f;
+static const uint32_t SNAPSHOT_INTERVAL = 1;
+static bool MacroBotSaveRequested = false;
+static bool MacroBotLoadRequested = false;
+static bool MacroBotClearRequested = false;
+static bool MacroBotPendingInput[5] = {};
+static MacroBotSnapshot MacroBotCurrentSnap = {};
+// ─── Render Mode ───
+static bool MacrobotRenderMode = false;
+static uint32_t MacroBotRenderFrameIndex = 0;
+static bool MacroBotRenderComplete = false;
+static bool MacroBotRenderRequested = false;
+static char MacroBotActiveRenderDir[512] = "";
 float Distance(Vector3 a, Vector3 b) {
     float dx = a.X - b.X;
     float dy = a.Y - b.Y;
@@ -464,6 +479,10 @@ Vector2 (*Touch_get_position)(void* touch);
 int (*Touch_get_phase)(void* touch);
 void (*set_time)(void *instance, float value);
 void (*ToggleShadow)(void* instance);
+// ─── Render Mode function pointers ───
+void (*CaptureScreenshot)(monoString* filename);
+int  (*Screen_get_width)();
+int  (*Screen_get_height)();
 void* (*get_bones)(void* renderer);
 void* (*get_name)(void* obj);
 void (*DoCatchup)(void *instance, float value);
@@ -525,6 +544,20 @@ bool AutoJump = false;
 bool AutoDive = false;
 bool AutoLeft = false;
 bool AutoRight = false;
+bool SmartAutoDodge = false;
+struct RaycastHit {
+    Vector3 m_Point;
+    Vector3 m_Normal;
+    uint32_t m_FaceID;
+    float m_Distance;
+    Vector2 m_UV;
+    int m_Collider;
+    char padding[256];
+};
+bool (*Physics_Raycast_Hit)(Vector3 origin, Vector3 direction, RaycastHit* hitInfo, float maxDistance);
+void* (*RaycastHit_get_collider)(RaycastHit* hit);
+void* (*Component_get_gameObject)(void* component);
+monoString* (*Object_get_name)(void* obj);
 bool NoLaneChangeDelay = false;
 float DestinationBonus;
 bool Teleport500m;
@@ -643,6 +676,7 @@ float AutoBendStrafeTime = 0.0f;
 float BHopStrength = 1;
 bool BHopStrafing;
 float BHopSpeed = 0.05f;
+float CameraSpinDurationSlider = 1.0f;
 float BHopStrafeTime = 0.0f;
 bool orthographic;
 float orthographicsize;
@@ -794,7 +828,13 @@ bool ChaosAutoSwipe = false;
 bool ToggleStartEndPosition = false;
 bool ToggleStartEnd_ForceDisable = false;
 bool ShowPlayerPosition = false;
+bool ShowCheatIndicator = false;
 bool ShowEndLevelInfo = false;
+bool InfiniteJumps = false;
+bool IsStumble = false;
+bool IsApplyGravity = false;
+bool ClipIntoTrains = false;
+bool InstantLaneChange = false;
 bool ShowLevelPercentage = false;
 float LevelEndPosition;
 Vector3 StartEndInitialPosition = Vector3::Zero();
@@ -993,12 +1033,18 @@ static bool ageBypassDone = false;
 bool IsAgeSet = false;
 bool AgeConfirmed = false;
 bool DataHandlingContinued = false;
-Anchor SwipeAnchor        = Anchor::BOTTOM_CENTER;
-Anchor SeedAnchor         = Anchor::BOTTOM_CENTER;
-Anchor SpeedrunTimeAnchor        = Anchor::BOTTOM_CENTER;
-Anchor TimeAnchor   = Anchor::BOTTOM_CENTER;
+Anchor SwipeAnchor        = Anchor::TOP_LEFT;
+Anchor SeedAnchor         = Anchor::TOP_LEFT;
+Anchor SpeedrunTimeAnchor        = Anchor::TOP_LEFT;
+Anchor TimeAnchor   = Anchor::TOP_LEFT;
 Anchor MacrobotAnchor     = Anchor::TOP_LEFT;
-Anchor PlayerPosAnchor    = Anchor::TOP_RIGHT;
+Anchor PlayerPosAnchor    = Anchor::TOP_LEFT;
+Anchor CheatIndicatorAnchor = Anchor::TOP_LEFT;
+Anchor FpsAnchor          = Anchor::TOP_LEFT;
+bool ShowFPS = false;
+static float currentFPS = 0.0f;
+static float fpsTimeAccumulator = 0.0f;
+static int fpsFrames = 0;
 int TextOpacity = 128;
 float TextRainbowSpeed = 1.0f;
 void *PauseSlice = NULL;
@@ -1006,12 +1052,29 @@ void *RunStateCountdown = NULL;
 void *CameraRigController = NULL;
 float GameCountdownTime;
 bool pendingRigReset = false;
+
+bool hook_GetKey(int keyCode) {
+    return orig_GetKey(keyCode);
+}
+bool hook_GetKeyHold(int keyCode) {
+    return orig_GetKeyHold(keyCode);
+}
+bool IsKeyDown(int key) {
+    return hook_GetKeyHold(key);
+}
+
 extern "C"
 JNIEXPORT void JNICALL
 Java_meina_ai_modmenu_FloatingModMenuService_nativeJoystick(JNIEnv*, jclass, jfloat x, jfloat y)
 {
     g_JoystickX = x;
     g_JoystickY = y;
+}
+
+extern "C"
+JNIEXPORT jfloat JNICALL
+Java_meina_ai_modmenu_FloatingModMenuService_getTimescaleValue(JNIEnv *env, jclass type) {
+    return (timescalevalue != 0.0f) ? timescalevalue : 1.0f;
 }
 uint64_t GetTimeMs() {
     struct timespec ts;
@@ -1029,30 +1092,31 @@ std::string GetSystemTime() {
     return std::string(buffer);
 }
 void DrawESP(PoisonModzEsp esp, int screenWidth, int screenHeight) {
+    char buf[128];
+    if (ShowFPS) {
+        snprintf(buf, sizeof(buf), "FPS: %.0f", currentFPS);
+        esp.DrawText(SetColorText, buf,
+                     FpsAnchor, TextSize, TextOutline, TextRainbow, TextOpacity, TextRainbowSpeed);
+    }
     if (DisplaySwipeCounter && DisplaySwipePerSecond && Combine) {
-        std::string displayText =
-            std::to_string(SwipePerSecond) + " | " +
-            std::to_string(ShowSwipeCounter);
-        esp.DrawText(SetColorText, displayText.c_str(),
+        snprintf(buf, sizeof(buf), "%d | %d", SwipePerSecond, ShowSwipeCounter);
+        esp.DrawText(SetColorText, buf,
                      SwipeAnchor, TextSize, TextOutline, TextRainbow, TextOpacity, TextRainbowSpeed);
     } else {
         if (DisplaySwipePerSecond) {
-            std::string displayText =
-                "Swipe Per Second: " + std::to_string(SwipePerSecond);
-            esp.DrawText(SetColorText, displayText.c_str(),
+            snprintf(buf, sizeof(buf), "Swipe Per Second: %d", SwipePerSecond);
+            esp.DrawText(SetColorText, buf,
                          SwipeAnchor, TextSize, TextOutline, TextRainbow, TextOpacity, TextRainbowSpeed);
         }
         if (DisplaySwipeCounter) {
-            std::string displayText =
-                "Swipe Counter: " + std::to_string(ShowSwipeCounter);
-            esp.DrawText(SetColorText, displayText.c_str(),
+            snprintf(buf, sizeof(buf), "Swipe Counter: %d", ShowSwipeCounter);
+            esp.DrawText(SetColorText, buf,
                          SwipeAnchor, TextSize, TextOutline, TextRainbow, TextOpacity, TextRainbowSpeed);
         }
     }
     if (ShowCurrentSeeds) {
-        std::string displayText =
-            "Seed: " + std::to_string(SeedsDisplay);
-        esp.DrawText(SetColorText, displayText.c_str(),
+        snprintf(buf, sizeof(buf), "Seed: %d", SeedsDisplay);
+        esp.DrawText(SetColorText, buf,
                      SeedAnchor, TextSize, TextOutline, TextRainbow, TextOpacity, TextRainbowSpeed);
     }
     if (DisplayRunTime) {
@@ -1061,61 +1125,77 @@ void DrawESP(PoisonModzEsp esp, int screenWidth, int screenHeight) {
         int minutes      = (totalMilliseconds % 3600000) / 60000;
         int seconds      = (totalMilliseconds % 60000) / 1000;
         int milliseconds = totalMilliseconds % 1000;
-        char timeStr[32];
-        if (hours > 0) {
-            snprintf(timeStr, sizeof(timeStr),
-                     "%d:%02d:%02d.%03d",
-                     hours, minutes, seconds, milliseconds);
-        }
-        else if (minutes > 0) {
-            snprintf(timeStr, sizeof(timeStr),
-                     "%d:%02d.%03d",
-                     minutes, seconds, milliseconds);
-        }
-        else {
-            snprintf(timeStr, sizeof(timeStr),
-                     "%d.%03d",
-                     seconds, milliseconds);
-        }
-        std::string displayText =
-            "Timer: " + std::string(timeStr);
-        esp.DrawText(SetColorText, displayText.c_str(),
+        if (hours > 0)
+            snprintf(buf, sizeof(buf), "Timer: %d:%02d:%02d.%03d", hours, minutes, seconds, milliseconds);
+        else if (minutes > 0)
+            snprintf(buf, sizeof(buf), "Timer: %d:%02d.%03d", minutes, seconds, milliseconds);
+        else
+            snprintf(buf, sizeof(buf), "Timer: %d.%03d", seconds, milliseconds);
+        esp.DrawText(SetColorText, buf,
                      SpeedrunTimeAnchor, TextSize, TextOutline, TextRainbow, TextOpacity, TextRainbowSpeed);
     }
     if (DisplaySystemTime) {
-        std::string displayText =
-            "System Time: " + GetSystemTime();
-        esp.DrawText(SetColorText, displayText.c_str(),
+        snprintf(buf, sizeof(buf), "System Time: %s", GetSystemTime().c_str());
+        esp.DrawText(SetColorText, buf,
                      TimeAnchor, TextSize, TextOutline, TextRainbow, TextOpacity, TextRainbowSpeed);
     }
     if (ShowMacrobotInfo) {
-        std::string modeText =
-            MacrobotRecordingMode ? "Recording" :
-            (MacrobotPlaybackMode ? "Playback" : "Idle");
-        esp.DrawText(SetColorText,
-                     ("Macrobot Mode: " + modeText).c_str(),
+        const char* modeText = MacrobotRenderMode ? "Rendering" :
+            (MacrobotRecordingMode ? "Recording" :
+            (MacrobotPlaybackMode ? "Playback" : "Idle"));
+        snprintf(buf, sizeof(buf), "Macrobot: %s", modeText);
+        esp.DrawText(SetColorText, buf,
                      MacrobotAnchor, TextSize, TextOutline, TextRainbow, TextOpacity, TextRainbowSpeed);
-        int total  = (int)MacrobotActions.size();
-        int played = MacrobotPlaybackMode ? (int)PlaybackIndex : 0;
-        esp.DrawText(SetColorText,
-                     ("Movement Recorded: " + std::to_string(total)).c_str(),
+        snprintf(buf, sizeof(buf), "Frame: %u / %u", MacroBotFrameCounter,
+                 MacrobotPlaybackMode ? MacroBotTotalFrames : MacroBotFrameCounter);
+        esp.DrawText(SetColorText, buf,
                      MacrobotAnchor, TextSize, TextOutline, TextRainbow, TextOpacity, TextRainbowSpeed);
-        esp.DrawText(SetColorText,
-                     ("Movement Played: " + std::to_string(played)).c_str(),
+        snprintf(buf, sizeof(buf), "Inputs: %d | Seed: %d", (int)MacroBotInputs.size(), MacroBotRecordedSeed);
+        esp.DrawText(SetColorText, buf,
                      MacrobotAnchor, TextSize, TextOutline, TextRainbow, TextOpacity, TextRainbowSpeed);
+        if (MacrobotPlaybackMode) {
+            snprintf(buf, sizeof(buf), "Drift: %.2f", MacroBotDriftAmount);
+            esp.DrawText(SetColorText, buf,
+                         MacrobotAnchor, TextSize, TextOutline, TextRainbow, TextOpacity, TextRainbowSpeed);
+        }
+        if (MacrobotRenderMode) {
+            snprintf(buf, sizeof(buf), "Render: %u / %u", MacroBotRenderFrameIndex, MacroBotTotalFrames);
+            esp.DrawText(SetColorText, buf,
+                         MacrobotAnchor, TextSize, TextOutline, TextRainbow, TextOpacity, TextRainbowSpeed);
+        }
+        if (MacroBotRenderComplete) {
+            esp.DrawText(SetColorText, "Render complete! Assembling video...",
+                         MacrobotAnchor, TextSize, TextOutline, TextRainbow, TextOpacity, TextRainbowSpeed);
+        }
     }
     if (ShowPlayerPosition && PlayerGlobalInstance) {
-        Vector3 pos = get_position(get_transform(PlayerGlobalInstance));
-        char buffer[128];
-        snprintf(buffer, sizeof(buffer),
-                 "Player Pos: X: %.2f | Y: %.2f | Z: %.2f",
-                 pos.X, pos.Y, pos.Z);
-        esp.DrawText(SetColorText,
-                     buffer,
+        void* playerTr = get_transform(PlayerGlobalInstance);
+        Vector3 pos = get_position(playerTr);
+        Quaternion rot = get_rotation(playerTr);
+        snprintf(buf, sizeof(buf),
+                 "Player Debug:\nPos: X: %.2f | Y: %.2f | Z: %.2f\nRot: X: %.2f | Y: %.2f | Z: %.2f | W: %.2f",
+                 pos.X, pos.Y, pos.Z, rot.X, rot.Y, rot.Z, rot.W);
+        esp.DrawText(SetColorText, buf,
                      PlayerPosAnchor,
                      TextSize, TextOutline, TextRainbow, TextOpacity, TextRainbowSpeed);
     }
+    if (ShowCheatIndicator) {
+        bool isCheat = false;
+        if (GodModeV1 || GodModeV2 || GodModeV3 || GodModeV4 || GodModeV5) isCheat = true;
+        if (IsNoclipEnabled || NoBoundaryLimit || DisableBoundaryImpact || ClipIntoTrains || InvisibleTrack || RemoveCityModels || DestroyTheMap || Underground) isCheat = true;
+        if (InvisiblePlayer || NoCharacterTexture || FreezePlayer || FreezeAnimations || NoAnimations) isCheat = true;
+        if (AutoJump || AutoDive || AutoLeft || AutoRight || NoLaneChangeDelay || InstantLaneChange) isCheat = true;
+        if (SpeedMania || InfiniteJumps || IsStumble || IsApplyGravity) isCheat = true;
+        if (timescalevalue != 0.0f && timescalevalue != 1.0f) isCheat = true;
+        if (AllowTrainRotation || StopMovingTrain || isSpinbotX || isSpinbotY || isSpinbotZ || isSpinbotCrazy || LaneChangeSpinbot) isCheat = true;
+        if (Freecam || AutoBendSwitch || CameraSpinbotX || CameraSpinbotZ || CameraSpinbotY || firstPerson || orthographic) isCheat = true;
+        if (TeleportToPostionQuick) isCheat = true;
+        
+        Color indColor = isCheat ? Color::Red() : Color::Green();
+        esp.DrawText(indColor, "\xE2\xAC\xA4", CheatIndicatorAnchor, TextSize * 1.1f, TextOutline, false, TextOpacity, 0);
+    }
 }
+bool SyncAudioWithTimescale = false;
 extern "C"
 JNIEXPORT void JNICALL
 Java_meina_ai_modmenu_FloatingModMenuService_DrawOn(JNIEnv *env, jclass type, jobject espView, jobject canvas) {
@@ -1128,201 +1208,56 @@ float (*orig_get_deltaTime)();
 float hook_get_deltaTime() {
     float result = orig_get_deltaTime();
     if (MacrobotRecordingMode || MacrobotPlaybackMode) {
-        RealElapsedTime += result;
+        return MacroBotFixedDt;
     }
     return result;
 }
-void UpdateDustRainbowColor() {
-    auto currentTime = std::chrono::steady_clock::now();
-    std::chrono::duration<float> elapsedTime = currentTime - lastDustColorChangeTime;
-    if (RainbowDust && elapsedTime.count() >= (0.1f / dustRainbowSpeed)) {
-        if (increasingDustGreen) {
-            dustGreen += dustRainbowSpeed;
-            if (dustGreen >= 255.0f) {
-                dustGreen = 255.0f;
-                increasingDustGreen = false;
-                increasingDustBlue = true;
-            }
-        } else if (increasingDustBlue) {
-            dustBlue += dustRainbowSpeed;
-            if (dustBlue >= 255.0f) {
-                dustBlue = 255.0f;
-                increasingDustBlue = false;
-                increasingDustRed = true;
-            }
-        } else if (increasingDustRed) {
-            dustRed += dustRainbowSpeed;
-            if (dustRed >= 255.0f) {
-                dustRed = 255.0f;
-                increasingDustRed = false;
-                increasingDustGreen = true;
-            }
-        }
-        if (!increasingDustGreen) {
-            dustGreen -= dustRainbowSpeed;
-            if (dustGreen <= 0.0f) {
-                dustGreen = 0.0f;
-            }
-        }
-        if (!increasingDustBlue) {
-            dustBlue -= dustRainbowSpeed;
-            if (dustBlue <= 0.0f) {
-                dustBlue = 0.0f;
-            }
-        }
-        if (!increasingDustRed) {
-            dustRed -= dustRainbowSpeed;
-            if (dustRed <= 0.0f) {
-                dustRed = 0.0f;
-            }
-        }
-        SetColorDust = Color(dustRed / 255.0f, dustGreen / 255.0f, dustBlue / 255.0f, 1);
-        lastDustColorChangeTime = currentTime;
+inline void RainbowCycleStep(float& r, float& g, float& b,
+                             bool& incR, bool& incG, bool& incB,
+                             float speed,
+                             std::chrono::steady_clock::time_point& lastTime,
+                             Color& outColor, float alpha = 1.0f) {
+    auto now = std::chrono::steady_clock::now();
+    if (std::chrono::duration<float>(now - lastTime).count() < (0.1f / speed)) return;
+    if (incG) {
+        g += speed;
+        if (g >= 255.0f) { g = 255.0f; incG = false; incB = true; }
+    } else if (incB) {
+        b += speed;
+        if (b >= 255.0f) { b = 255.0f; incB = false; incR = true; }
+    } else if (incR) {
+        r += speed;
+        if (r >= 255.0f) { r = 255.0f; incR = false; incG = true; }
     }
+    if (!incG) { g -= speed; if (g <= 0.0f) g = 0.0f; }
+    if (!incB) { b -= speed; if (b <= 0.0f) b = 0.0f; }
+    if (!incR) { r -= speed; if (r <= 0.0f) r = 0.0f; }
+    outColor = Color(r / 255.0f, g / 255.0f, b / 255.0f, alpha);
+    lastTime = now;
+}
+void UpdateDustRainbowColor() {
+    if (!RainbowDust) return;
+    RainbowCycleStep(dustRed, dustGreen, dustBlue,
+                     increasingDustRed, increasingDustGreen, increasingDustBlue,
+                     dustRainbowSpeed, lastDustColorChangeTime, SetColorDust);
 }
 void UpdateSkyRainbowColor() {
-    auto currentTime = std::chrono::steady_clock::now();
-    std::chrono::duration<float> elapsedTime = currentTime - lastSkyColorChangeTime;
-    if (RainbowSky && elapsedTime.count() >= (0.1f / skyRainbowSpeed)) {
-        if (increasingSkyGreen) {
-            skyGreen += skyRainbowSpeed;
-            if (skyGreen >= 255.0f) {
-                skyGreen = 255.0f;
-                increasingSkyGreen = false;
-                increasingSkyBlue = true;
-            }
-        } else if (increasingSkyBlue) {
-            skyBlue += skyRainbowSpeed;
-            if (skyBlue >= 255.0f) {
-                skyBlue = 255.0f;
-                increasingSkyBlue = false;
-                increasingSkyRed = true;
-            }
-        } else if (increasingSkyRed) {
-            skyRed += skyRainbowSpeed;
-            if (skyRed >= 255.0f) {
-                skyRed = 255.0f;
-                increasingSkyRed = false;
-                increasingSkyGreen = true;
-            }
-        }
-        if (!increasingSkyGreen) {
-            skyGreen -= skyRainbowSpeed;
-            if (skyGreen <= 0.0f) {
-                skyGreen = 0.0f;
-            }
-        }
-        if (!increasingSkyBlue) {
-            skyBlue -= skyRainbowSpeed;
-            if (skyBlue <= 0.0f) {
-                skyBlue = 0.0f;
-            }
-        }
-        if (!increasingSkyRed) {
-            skyRed -= skyRainbowSpeed;
-            if (skyRed <= 0.0f) {
-                skyRed = 0.0f;
-            }
-        }
-        SkyColor = Color(skyRed / 255.0f, skyGreen / 255.0f, skyBlue / 255.0f, 1.0f);
-        lastSkyColorChangeTime = currentTime;
-    }
+    if (!RainbowSky) return;
+    RainbowCycleStep(skyRed, skyGreen, skyBlue,
+                     increasingSkyRed, increasingSkyGreen, increasingSkyBlue,
+                     skyRainbowSpeed, lastSkyColorChangeTime, SkyColor);
 }
 void UpdateRainbowColor() {
-    auto currentTime = std::chrono::steady_clock::now();
-    std::chrono::duration<float> elapsedTime = currentTime - lastColorChangeTime;
-    if (RainbowFog && elapsedTime.count() >= (0.1f / rainbowSpeed)) { 
-        if (increasingGreen) {
-            cycleGreen += rainbowSpeed;
-            if (cycleGreen >= 255.0f) {
-                cycleGreen = 255.0f;
-                increasingGreen = false;
-                increasingBlue = true;
-            }
-        } else if (increasingBlue) {
-            cycleBlue += rainbowSpeed;
-            if (cycleBlue >= 255.0f) {
-                cycleBlue = 255.0f;
-                increasingBlue = false;
-                increasingRed = true;
-            }
-        } else if (increasingRed) {
-            cycleRed += rainbowSpeed;
-            if (cycleRed >= 255.0f) {
-                cycleRed = 255.0f;
-                increasingRed = false;
-                increasingGreen = true;
-            }
-        }
-        if (!increasingGreen) {
-            cycleGreen -= rainbowSpeed;
-            if (cycleGreen <= 0.0f) {
-                cycleGreen = 0.0f;
-            }
-        }
-        if (!increasingBlue) {
-            cycleBlue -= rainbowSpeed;
-            if (cycleBlue <= 0.0f) {
-                cycleBlue = 0.0f;
-            }
-        }
-        if (!increasingRed) {
-            cycleRed -= rainbowSpeed;
-            if (cycleRed <= 0.0f) {
-                cycleRed = 0.0f;
-            }
-        }
-        SetColorFog = Color(cycleRed / 255.0f, cycleGreen / 255.0f, cycleBlue / 255.0f, 1);
-        lastColorChangeTime = currentTime;
-    }
+    if (!RainbowFog) return;
+    RainbowCycleStep(cycleRed, cycleGreen, cycleBlue,
+                     increasingRed, increasingGreen, increasingBlue,
+                     rainbowSpeed, lastColorChangeTime, SetColorFog);
 }
 void UpdateGuiRainbowColor() {
-    auto currentTime = std::chrono::steady_clock::now();
-    std::chrono::duration<float> elapsedTime = currentTime - lastGUIColorChangeTime;
-    if (RainbowGUIColor && elapsedTime.count() >= (0.1f / guiRainbowSpeed)) {
-        if (increasingDustGreen) {
-            dustGreen += guiRainbowSpeed;
-            if (dustGreen >= 255.0f) {
-                dustGreen = 255.0f;
-                increasingDustGreen = false;
-                increasingDustBlue = true;
-            }
-        } else if (increasingDustBlue) {
-            dustBlue += guiRainbowSpeed;
-            if (dustBlue >= 255.0f) {
-                dustBlue = 255.0f;
-                increasingDustBlue = false;
-                increasingDustRed = true;
-            }
-        } else if (increasingDustRed) {
-            dustRed += guiRainbowSpeed;
-            if (dustRed >= 255.0f) {
-                dustRed = 255.0f;
-                increasingDustRed = false;
-                increasingDustGreen = true;
-            }
-        }
-        if (!increasingDustGreen) {
-            dustGreen -= guiRainbowSpeed;
-            if (dustGreen <= 0.0f) {
-                dustGreen = 0.0f;
-            }
-        }
-        if (!increasingDustBlue) {
-            dustBlue -= guiRainbowSpeed;
-            if (dustBlue <= 0.0f) {
-                dustBlue = 0.0f;
-            }
-        }
-        if (!increasingDustRed) {
-            dustRed -= guiRainbowSpeed;
-            if (dustRed <= 0.0f) {
-                dustRed = 0.0f;
-            }
-        }
-        ColorGui = Color(dustRed / 255.0f, dustGreen / 255.0f, dustBlue / 255.0f, 1);
-        lastGUIColorChangeTime = currentTime;
-    }
+    if (!RainbowGUIColor) return;
+    RainbowCycleStep(dustRed, dustGreen, dustBlue,
+                     increasingDustRed, increasingDustGreen, increasingDustBlue,
+                     guiRainbowSpeed, lastGUIColorChangeTime, ColorGui);
 }
 void AutoBend() {
     AutoBendStrafeTime += AutoBendSpeed; 
@@ -1330,17 +1265,36 @@ void AutoBend() {
 }
 void BHopStrafe() {
     static float BHopStrafeTime = 0.0f; 
+    static bool isSpinning = false;
+    static float spinTimer = 0.0f;
+    
     BHopStrafeTime += BHopSpeed;
-    RCamY = BHopStrength * sinf(BHopStrafeTime);
-}
-bool hook_GetKey(int keyCode) {
-    return orig_GetKey(keyCode);
-}
-bool hook_GetKeyHold(int keyCode) {
-    return orig_GetKeyHold(keyCode);
-}
-bool IsKeyDown(int key) {
-    return hook_GetKeyHold(key);
+    float baseRCamY = BHopStrength * sinf(BHopStrafeTime);
+
+    if (firstPerson && !isSpinning && hook_GetKey(102)) { // KeyCode.F
+        isSpinning = true;
+        spinTimer = 0.0f;
+    }
+
+    if (isSpinning && firstPerson) {
+        float effectiveTimescale = (timescalevalue != 0.0f) ? timescalevalue : 1.0f;
+        float dt = orig_get_deltaTime() * effectiveTimescale;
+        spinTimer += dt;
+        
+        float duration = (CameraSpinDurationSlider > 0.0f) ? CameraSpinDurationSlider : 1.0f;
+        if (spinTimer >= duration) {
+            spinTimer = duration;
+            isSpinning = false;
+        }
+        
+        // Ease-in and ease-out using cosine curve for a perfectly smooth 360 spin
+        float progress = spinTimer / duration;
+        float spinAngle = 360.0f * (0.5f - 0.5f * cosf(progress * 3.1415926535f)); 
+        RCamY = baseRCamY + spinAngle;
+    } else {
+        isSpinning = false;
+        RCamY = baseRCamY;
+    }
 }
 void UpdateFreecam(void* camTransform)
 {
@@ -1426,36 +1380,125 @@ void UpdateFreecam(void* camTransform)
         set_rotation(camTr, rot);
     }
 }
-void RecordMacrobotAction(const std::string& actionName) {
-    if (!MacrobotRecordingMode)
-        return;
-    MacrobotActions.push_back({
-        RealElapsedTime,
-        actionName
-    });
+void RecordMacroBotInput(uint8_t action) {
+    if (!MacrobotRecordingMode) return;
+    if (action < 5) MacroBotPendingInput[action] = true;
 }
-void ResetMacrobotPlayback() {
-    PlaybackIndex = 0;
-    RealElapsedTime = 0.0;
-}
-void ApplyTrajectoryAssist(void* instance, const MacrobotFrame& frame)
-{
-    Vector3 current = get_position(get_transform(PlayerGlobalInstance));
-    Vector3 diff = frame.position - current;
-    float dist =
-        sqrt(diff.X * diff.X +
-             diff.Y * diff.Y +
-             diff.Z * diff.Z);
-    if (dist > 0.2f)
-    {
-        Vector3 corrected = current + diff * 0.35f;
-        Teleport(PlayerGlobalInstance, corrected);
+void SaveMacroBotRecording() {
+    mkdir("/sdcard/Download", 0777);
+    mkdir("/sdcard/Download/Annette", 0777);
+    mkdir("/sdcard/Download/Annette/macros", 0777);
+    char filename[256];
+    snprintf(filename, sizeof(filename), "/sdcard/Download/Annette/macros/macro_seed%d.bin", MacroBotRecordedSeed);
+    std::ofstream file(filename, std::ios::binary);
+    if (!file.is_open()) return;
+    uint32_t magic = 0x4D424F54;
+    uint32_t version = 1;
+    int32_t seed = MacroBotRecordedSeed;
+    uint32_t totalFrames = MacroBotFrameCounter;
+    uint32_t inputCount = (uint32_t)MacroBotInputs.size();
+    uint32_t snapshotCount = (uint32_t)MacroBotSnapshots.size();
+    file.write((char*)&magic, 4);
+    file.write((char*)&version, 4);
+    file.write((char*)&seed, 4);
+    file.write((char*)&totalFrames, 4);
+    file.write((char*)&inputCount, 4);
+    file.write((char*)&snapshotCount, 4);
+    for (auto& inp : MacroBotInputs) {
+        file.write((char*)&inp.frame, 4);
+        file.write((char*)&inp.action, 1);
     }
-    void* tr = get_transform(PlayerGlobalInstance);
-    Quaternion currentRot = get_rotation(tr);
-    Quaternion blended =
-        Quaternion_Slerp(currentRot, frame.rotation, 0.25f);
-    set_rotation(tr, blended);
+    for (auto& snap : MacroBotSnapshots) {
+        file.write((char*)&snap.frame, 4);
+        file.write((char*)&snap.position.X, 4);
+        file.write((char*)&snap.position.Y, 4);
+        file.write((char*)&snap.position.Z, 4);
+        file.write((char*)&snap.rotation.X, 4);
+        file.write((char*)&snap.rotation.Y, 4);
+        file.write((char*)&snap.rotation.Z, 4);
+        file.write((char*)&snap.rotation.W, 4);
+    }
+    file.close();
+}
+bool LoadMacroBotRecording() {
+    char filename[256];
+    int loadSeed = (SetSeedsInput != 0) ? SetSeedsInput : MacroBotRecordedSeed;
+    snprintf(filename, sizeof(filename), "/sdcard/Download/Annette/macros/macro_seed%d.bin", loadSeed);
+    std::ifstream file(filename, std::ios::binary);
+    if (!file.is_open()) return false;
+    uint32_t magic, version;
+    int32_t seed;
+    uint32_t totalFrames, inputCount, snapshotCount;
+    file.read((char*)&magic, 4);
+    if (magic != 0x4D424F54) { file.close(); return false; }
+    file.read((char*)&version, 4);
+    file.read((char*)&seed, 4);
+    file.read((char*)&totalFrames, 4);
+    file.read((char*)&inputCount, 4);
+    file.read((char*)&snapshotCount, 4);
+    MacroBotRecordedSeed = seed;
+    MacroBotTotalFrames = totalFrames;
+    MacroBotInputs.clear();
+    MacroBotSnapshots.clear();
+    MacroBotInputs.resize(inputCount);
+    MacroBotSnapshots.resize(snapshotCount);
+    for (uint32_t i = 0; i < inputCount; i++) {
+        file.read((char*)&MacroBotInputs[i].frame, 4);
+        file.read((char*)&MacroBotInputs[i].action, 1);
+    }
+    for (uint32_t i = 0; i < snapshotCount; i++) {
+        file.read((char*)&MacroBotSnapshots[i].frame, 4);
+        file.read((char*)&MacroBotSnapshots[i].position.X, 4);
+        file.read((char*)&MacroBotSnapshots[i].position.Y, 4);
+        file.read((char*)&MacroBotSnapshots[i].position.Z, 4);
+        file.read((char*)&MacroBotSnapshots[i].rotation.X, 4);
+        file.read((char*)&MacroBotSnapshots[i].rotation.Y, 4);
+        file.read((char*)&MacroBotSnapshots[i].rotation.Z, 4);
+        file.read((char*)&MacroBotSnapshots[i].rotation.W, 4);
+    }
+    file.close();
+    return true;
+}
+// ─── Render Mode helpers ───
+void PrepareRenderDirectory() {
+    mkdir("/sdcard/Download", 0777);
+    mkdir("/sdcard/Download/Annette", 0777);
+    mkdir("/sdcard/Download/Annette/renders", 0777);
+    time_t now = time(nullptr);
+    struct tm* t = localtime(&now);
+    snprintf(MacroBotActiveRenderDir, sizeof(MacroBotActiveRenderDir),
+        "/sdcard/Download/Annette/renders/render_%04d%02d%02d_%02d%02d%02d",
+        t->tm_year + 1900, t->tm_mon + 1, t->tm_mday,
+        t->tm_hour, t->tm_min, t->tm_sec);
+    mkdir(MacroBotActiveRenderDir, 0777);
+}
+void CaptureRenderFrame(uint32_t frameIndex) {
+    if (!CaptureScreenshot) return;
+    char filename[512];
+    snprintf(filename, sizeof(filename),
+        "%s/frame_%06u.png", MacroBotActiveRenderDir, frameIndex);
+    
+    LOGI("Capturing frame %u to %s", frameIndex, filename);
+    
+    monoString* str = CreateIl2cppString(filename);
+    if (str) {
+        ((void (*)(monoString*, void*))CaptureScreenshot)(str, nullptr);
+    } else {
+        LOGE("Failed to create il2cpp string for path!");
+    }
+}
+void AssembleRenderVideo() {
+    int w = Screen_get_width  ? Screen_get_width()  : 1920;
+    int h = Screen_get_height ? Screen_get_height() : 1080;
+    char cmd[1024];
+    snprintf(cmd, sizeof(cmd),
+        "/sdcard/Download/Annette/ffmpeg -y -framerate 60 -i %s/frame_%%06d.png "
+        "-c:v libx264 -preset fast -crf 18 "
+        "-vf scale=%d:%d -pix_fmt yuv420p "
+        "%s/output.mp4 &",
+        MacroBotActiveRenderDir, w, h, MacroBotActiveRenderDir);
+    system(cmd);
+    LOGI("Render video assembly started: %s/output.mp4", MacroBotActiveRenderDir);
 }
 void (*old_CharacterMotor_Update)(void *instance);
 void CharacterMotor_Update(void *instance) {
@@ -1464,20 +1507,13 @@ void CharacterMotor_Update(void *instance) {
         return;
     }
     PlayerGlobalInstance = instance;
-    Vector3 currentPos = get_position(get_transform(instance));
-    Quaternion currentRot = get_rotation(get_transform(instance));
-    void* PlayerController = nullptr;
-    void* PlayerConfig = nullptr;
-    PlayerController = *(void **)((uint64_t)instance + 0x30);
-    PlayerConfig     = *(void **)((uint64_t)instance + 0x18);
-    if (Underground) {
-        if (PlayerController) {
-            set_radius(PlayerController, INFINITY);
-        }
-    } else {
-        if (PlayerController) {
-            set_radius(PlayerController, 2.0f);
-        }
+    void* playerTr = get_transform(instance);
+    Vector3 currentPos = get_position(playerTr);
+    Quaternion currentRot = get_rotation(playerTr);
+    void* PlayerController = *(void **)((uint64_t)instance + 0x30);
+    void* PlayerConfig     = *(void **)((uint64_t)instance + 0x18);
+    if (PlayerController) {
+        set_radius(PlayerController, Underground ? INFINITY : 2.0f);
     }
     if (PlayerConfig) {
         float* speed1 = (float*)((uint64_t)PlayerConfig + 0x28);
@@ -1490,7 +1526,7 @@ void CharacterMotor_Update(void *instance) {
             *speed2 = 179.0f;
         }
     }
-    Vector3 Destination = get_position(get_transform(instance));
+    Vector3 Destination = currentPos;
     float currentElapsed = get_ElapsedRunTime(instance);
     bool startedNewRun = currentElapsed < lastElapsedRunTime;
     lastElapsedRunTime = currentElapsed;
@@ -1499,61 +1535,104 @@ void CharacterMotor_Update(void *instance) {
         get_unscaledDeltaTime
             ? get_unscaledDeltaTime(instance)
             : get_deltaTime(instance) / ((timescalevalue != 0.0f) ? timescalevalue : 1.0f);
+    if (MacroBotSaveRequested) {
+        SaveMacroBotRecording();
+        MacroBotSaveRequested = false;
+    }
+    if (MacroBotLoadRequested) {
+        if (LoadMacroBotRecording()) {
+            SetSeedsInput = MacroBotRecordedSeed;
+        }
+        MacroBotLoadRequested = false;
+    }
+    if (MacroBotClearRequested) {
+        MacroBotInputs.clear();
+        MacroBotSnapshots.clear();
+        MacroBotFrameCounter = 0;
+        MacroBotTotalFrames = 0;
+        MacroBotRecordedSeed = 0;
+        MacroBotClearRequested = false;
+    }
+    if (MacroBotRenderRequested) {
+        if (LoadMacroBotRecording()) {
+            SetSeedsInput = MacroBotRecordedSeed;
+            PrepareRenderDirectory();
+            MacrobotRenderMode = true;
+            MacrobotPlaybackMode = true;
+            MacrobotRecordingMode = false;
+            MacroBotRenderFrameIndex = 0;
+            MacroBotRenderComplete = false;
+            if (set_targetFrameRate) set_targetFrameRate(60);
+        }
+        MacroBotRenderRequested = false;
+    }
     if (MacrobotRecordingMode && MacrobotPlaybackMode)
         MacrobotPlaybackMode = false;
     if (MacrobotRecordingMode)
     {
         if (!wasRecordingLastFrame || startedNewRun)
         {
-            MacrobotActions.clear();
-            MacrobotFrames.clear();
-            RealElapsedTime = 0.0;
-            RecordedTimeScale = (timescalevalue != 0.0f) ? timescalevalue : 1.0f;
+            MacroBotInputs.clear();
+            MacroBotSnapshots.clear();
+            MacroBotInputs.reserve(5000);
+            MacroBotSnapshots.reserve(36000);
+            MacroBotFrameCounter = 0;
+            MacroBotRecordedSeed = CurrentSeed;
+            memset(MacroBotPendingInput, 0, sizeof(MacroBotPendingInput));
         }
-        RealElapsedTime += unscaledDelta;
-        MacrobotFrame frame;
-        frame.timestamp = RealElapsedTime;
-        frame.position  = get_position(get_transform(instance));
-        frame.rotation  = get_rotation(get_transform(instance));
-        MacrobotFrames.push_back(frame);
+        MacroBotFrameCounter++;
+        for (uint8_t i = 0; i < 5; i++) {
+            if (MacroBotPendingInput[i]) {
+                MacroBotInputs.push_back({MacroBotFrameCounter, i});
+                MacroBotPendingInput[i] = false;
+            }
+        }
+        MacroBotTotalFrames = MacroBotFrameCounter;
     }
     if (MacrobotPlaybackMode)
     {
         if (!wasPlayingLastFrame || startedNewRun)
         {
-            PlaybackIndex = 0;
-            RealElapsedTime = 0.0;
-            PrevPlaybackTime = 0.0;
-        }
-        RealElapsedTime += unscaledDelta;
-        double currentScale =
-            (timescalevalue != 0.0f) ? timescalevalue : 1.0f;
-        double playbackTime =
-            RealElapsedTime * (RecordedTimeScale / currentScale);
-        while (PlaybackIndex < MacrobotActions.size())
-        {
-            auto& action = MacrobotActions[PlaybackIndex];
-            if (action.timestamp > playbackTime)
-                break;
-            if (action.timestamp >= PrevPlaybackTime)
-            {
-                if (action.actionName == "Jump") Jump(instance);
-                else if (action.actionName == "Dive") Dive(instance);
-                else if (action.actionName == "ChangeLaneLeft") ChangeLane(instance, -1);
-                else if (action.actionName == "ChangeLaneRight") ChangeLane(instance, 1);
+            MacroBotFrameCounter = 0;
+            MacroBotPlaybackInputIdx = 0;
+            MacroBotPlaybackSnapIdx = 0;
+            MacroBotDriftAmount = 0.0f;
+            if (MacroBotRecordedSeed != 0) {
+                SetSeedsInput = MacroBotRecordedSeed;
             }
-            PlaybackIndex++;
         }
-        if (!MacrobotFrames.empty())
+        MacroBotFrameCounter++;
+        // Fire all inputs scheduled for this frame
+        while (MacroBotPlaybackInputIdx < MacroBotInputs.size())
         {
-            int frameIndex =
-                std::min(
-                    (int)(playbackTime * 60.0),
-                    (int)MacrobotFrames.size() - 1
-                );
-            ApplyTrajectoryAssist(instance, MacrobotFrames[frameIndex]);
+            auto& inp = MacroBotInputs[MacroBotPlaybackInputIdx];
+            if (inp.frame > MacroBotFrameCounter) break;
+            if (inp.frame == MacroBotFrameCounter) {
+                switch (inp.action) {
+                    case 0: Jump(instance); break;
+                    case 1: Dive(instance); break;
+                    case 2: ChangeLane(instance, -1); break;
+                    case 3: ChangeLane(instance, 1); break;
+                    case 4:
+                        if (EventInstance) SpawnHoverboard(EventInstance);
+                        break;
+                }
+            }
+            MacroBotPlaybackInputIdx++;
         }
-        PrevPlaybackTime = playbackTime;
+        if (MacrobotRenderMode && CaptureScreenshot) {
+            CaptureRenderFrame(MacroBotRenderFrameIndex);
+            MacroBotRenderFrameIndex++;
+        }
+        if (MacroBotFrameCounter >= MacroBotTotalFrames && MacroBotTotalFrames > 0) {
+            MacrobotPlaybackMode = false;
+            if (set_targetFrameRate) set_targetFrameRate(-1);
+            if (MacrobotRenderMode) {
+                MacrobotRenderMode = false;
+                MacroBotRenderComplete = true;
+                AssembleRenderVideo();
+            }
+        }
     }
     wasRecordingLastFrame = MacrobotRecordingMode;
     wasPlayingLastFrame  = MacrobotPlaybackMode;
@@ -1569,12 +1648,12 @@ void CharacterMotor_Update(void *instance) {
         }
     }
     if (isLocalPlayerSizeX || isLocalPlayerSizeY || isLocalPlayerSizeZ) {
-        set_localScale(get_transform(instance), Vector4(isLocalPlayerSizeX, isLocalPlayerSizeY, isLocalPlayerSizeZ));
+        set_localScale(playerTr, Vector4(isLocalPlayerSizeX, isLocalPlayerSizeY, isLocalPlayerSizeZ));
     }
     if (PlayerRotation) {
         Vector3 PRotation = Vector3(RPlayerY, RPlayerZ, RPlayerX);
         Quaternion PlayerRotationQ = EulerAngles(PRotation.X, PRotation.Y, PRotation.Z);
-        set_rotation(get_transform(instance), PlayerRotationQ);
+        set_rotation(playerTr, PlayerRotationQ);
     }
     if (TeleportToPostionQuick) {
         Teleport(instance, Vector3(PlayerPosXInput, PlayerPosYInput, PlayerPosZInput));
@@ -1631,6 +1710,75 @@ void CharacterMotor_Update(void *instance) {
     if (AutoDive) Dive(instance);
     if (AutoLeft) ChangeLane(instance, -1);
     if (AutoRight) ChangeLane(instance, 1);
+    if (SmartAutoDodge && Physics_Raycast_Hit != nullptr && get_position != nullptr && get_rotation != nullptr) {
+        static int dodgeCooldown = 0;
+        if (dodgeCooldown > 0) {
+            dodgeCooldown--;
+        } else {
+            void* pTr = get_transform(instance);
+            Vector3 pos = get_position(pTr);
+            Quaternion rot = get_rotation(pTr);
+            Vector3 fwd = Quaternion_Forward(rot);
+            fwd.Y = 0.0f; 
+            fwd = Normalize(fwd);
+            float heights[] = {1.0f, 0.5f, 1.5f};
+            bool dodged = false;
+            for (int h = 0; h < 3; h++) {
+                Vector3 origin = pos;
+                origin.Y += heights[h];
+                RaycastHit hit;
+                if (Physics_Raycast_Hit(origin, fwd, &hit, 50.0f)) {
+                    void* collider = RaycastHit_get_collider(&hit);
+                    if (collider) {
+                        void* gameObject = Component_get_gameObject(collider);
+                        if (gameObject) {
+                            monoString* mName = Object_get_name(gameObject);
+                            if (mName) {
+                                std::u16string ss((char16_t*)mName->getChars(), mName->getLength());
+                                std::string objName = utf16le_to_utf8(ss);
+                                for (size_t i = 0; i < objName.length(); i++) {
+                                    if (objName[i] >= 'A' && objName[i] <= 'Z') {
+                                        objName[i] += 32;
+                                    }
+                                }
+                                LOGI("AutoDodge Raycast Hit (Height %.1f): %s", heights[h], objName.c_str());
+                                if (objName.find("train_ramp") != std::string::npos || objName.find("coin") != std::string::npos || objName.find("magnet") != std::string::npos || objName.find("pogostick") != std::string::npos || objName.find("supersneaker") != std::string::npos) {
+                                    // Ignore
+                                } else if (objName.find("blocker_roll") != std::string::npos) {
+                                    LOGI("AutoDodge: Diving!");
+                                    Dive(instance);
+                                    dodgeCooldown = 40;
+                                    dodged = true;
+                                    break;
+                                } else if (objName.find("blocker_jump") != std::string::npos || objName.find("bush") != std::string::npos || objName.find("blocker_standard") != std::string::npos) {
+                                    LOGI("AutoDodge: Jumping!");
+                                    Jump(instance);
+                                    dodgeCooldown = 40;
+                                    dodged = true;
+                                    break;
+                                } else if (objName.find("train") != std::string::npos || objName.find("dumpster") != std::string::npos || objName.find("lightsignal") != std::string::npos || objName.find("pillars") != std::string::npos || objName.find("barrier") != std::string::npos) {
+                                    LOGI("AutoDodge: Changing Lane!");
+                                    if (pos.X > -0.5f && pos.X < 0.5f) {
+                                        ChangeLane(instance, -1);
+                                    } else if (pos.X <= -0.5f) {
+                                        ChangeLane(instance, 1);
+                                    } else if (pos.X >= 0.5f) {
+                                        ChangeLane(instance, -1);
+                                    }
+                                    dodgeCooldown = 40;
+                                    dodged = true;
+                                    break;
+                                } else {
+                                    LOGI("AutoDodge: Unrecognized, ignored.");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (!dodged) dodgeCooldown = 5;
+        }
+    }
     if (FreezePlayer || Freecam) {
         return;
     }
@@ -1656,6 +1804,33 @@ void CharacterMotor_Update(void *instance) {
         goldenActivated = true;
     }
     old_CharacterMotor_Update(instance);
+    // Post-physics: record snapshot (recording) or correct position (playback)
+    if (MacrobotRecordingMode) {
+        void* pTr = get_transform(instance);
+        MacroBotSnapshot snap;
+        snap.frame = MacroBotFrameCounter;
+        snap.position = get_position(pTr);
+        snap.rotation = get_rotation(pTr);
+        MacroBotSnapshots.push_back(snap);
+        MacroBotTotalFrames = MacroBotFrameCounter;
+    }
+    if (MacrobotPlaybackMode) {
+        void* pTr = get_transform(instance);
+        while (MacroBotPlaybackSnapIdx < MacroBotSnapshots.size()) {
+            auto& snap = MacroBotSnapshots[MacroBotPlaybackSnapIdx];
+            if (snap.frame > MacroBotFrameCounter) break;
+            if (snap.frame == MacroBotFrameCounter) {
+                Vector3 currentP = get_position(pTr);
+                float dx = snap.position.X - currentP.X;
+                float dy = snap.position.Y - currentP.Y;
+                float dz = snap.position.Z - currentP.Z;
+                MacroBotDriftAmount = sqrtf(dx*dx + dy*dy + dz*dz);
+                set_localPosition(pTr, snap.position);
+                set_rotation(pTr, snap.rotation);
+            }
+            MacroBotPlaybackSnapIdx++;
+        }
+    }
 }
 void (*orig_OnSequenceCompleted)(void* instance);
 void OnSequenceCompleted_Hooked(void* instance) {
@@ -1699,6 +1874,18 @@ void Kill_Hooked(void* instance, DeathCause cause) {
 }
 void (*old_AppManagers_Update)(void *instance);
 void AppManagers_Update(void *instance) {
+    if (ShowFPS && get_unscaledDeltaTime) {
+        float unscaledDt = get_unscaledDeltaTime(nullptr);
+        if (unscaledDt > 0.0f) {
+            fpsTimeAccumulator += unscaledDt;
+            fpsFrames++;
+            if (fpsTimeAccumulator >= 0.5f) {
+                currentFPS = (float)fpsFrames / fpsTimeAccumulator;
+                fpsFrames = 0;
+                fpsTimeAccumulator = 0.0f;
+            }
+        }
+    }
     if (instance == nullptr) {
         old_AppManagers_Update(instance);
         return;
@@ -1809,7 +1996,13 @@ void AppManagers_Update(void *instance) {
         }
     }
     if (setfpsvalue != 0) set_targetFrameRate(setfpsvalue);
-    if (timescaleaudio && ChangeAudioSpeed) {
+    if (SyncAudioWithTimescale && timescalevalue != 0.0f) {
+        if (MusicSource) set_pitch(MusicSource, timescalevalue);
+        if (CharacterAudioSource1) set_pitch(CharacterAudioSource1, timescalevalue);
+        if (CharacterAudioSource2) set_pitch(CharacterAudioSource2, timescalevalue);
+        if (CharacterAudioSource3) set_pitch(CharacterAudioSource3, timescalevalue);
+    }
+    else if (timescaleaudio && ChangeAudioSpeed) {
         if (MusicSource) set_pitch(MusicSource, timescaleaudio);
         if (CharacterAudioSource1) set_pitch(CharacterAudioSource1, timescaleaudio);
         if (CharacterAudioSource2) set_pitch(CharacterAudioSource2, timescaleaudio);
@@ -1836,8 +2029,10 @@ void AppManagers_Update(void *instance) {
         }
     }
     static void* Slice = nullptr;
+    static monoString* cachedSliceRunStr = nullptr;
     if (SliceManager && HideGUISwitch) {
-        void* currentSlice = GetActiveSlice(SliceManager, CreateIl2cppString("slice_Run"));
+        if (!cachedSliceRunStr) cachedSliceRunStr = CreateIl2cppString("slice_Run");
+        void* currentSlice = GetActiveSlice(SliceManager, cachedSliceRunStr);
         if (currentSlice && currentSlice != Slice) {
             HideSlice(SliceManager, currentSlice, nullptr, nullptr);
             Slice = currentSlice;
@@ -1886,7 +2081,6 @@ void RunStarted(void* instance) {
     }
     old_RunStarted(instance);
 }
-bool InfiniteJumps = false;
 bool (*old_get_CanJump)(void *instance);
 bool get_CanJump(void *instance) {
     if (instance != NULL && InfiniteJumps) {
@@ -1894,7 +2088,6 @@ bool get_CanJump(void *instance) {
     }
     return old_get_CanJump(instance);
 }
-bool IsStumble = false;
 void (*old_Stumble)(void *instance, int cause);
 void Stumble(void *instance, int cause) {
     if (!old_Stumble) return;
@@ -1903,7 +2096,6 @@ void Stumble(void *instance, int cause) {
     }
     old_Stumble(instance, cause);
 }
-bool IsApplyGravity = false;
 bool (*old_ApplyGravity)(void *instance);
 bool ApplyGravity(void *instance) {
     if (instance != NULL && IsApplyGravity) {
@@ -1911,7 +2103,6 @@ bool ApplyGravity(void *instance) {
     }
     return old_ApplyGravity(instance);
 }
-bool ClipIntoTrains = false;
 bool (*old_CancelLaneChanging)(void *instance);
 bool CancelLaneChanging(void *instance) {
     if (instance != NULL && ClipIntoTrains) {
@@ -2169,7 +2360,6 @@ void OnLaneChangeStarted(void *instance, int value) {
     }    
     old_OnLaneChangeStarted(instance, value);
 }
-bool InstantLaneChange = false;
 float LaneChangeSpeed;
 float LaneChangeSpeedFast;
 float (*old_get_LaneChangeDuration)(void *instance);
@@ -2323,25 +2513,25 @@ void Update_CharacterInputController(void *_player) {
             }
         }
     }
-    if (_player && EnableKeyboardSupport && PlayerGlobalInstance) {
+    if (_player && EnableKeyboardSupport && PlayerGlobalInstance && !MacrobotPlaybackMode) {
         auto handleGesture = [&](GestureInputType gesture) {
         GestureInputType finalGesture = gesture;
             if (!HasStartEndTriggered) {
                 if (finalGesture == GestureInputType::Up) {
                     JumpCount++;
-                    if (MacrobotRecordingMode) RecordMacrobotAction("Jump");
+                    if (MacrobotRecordingMode) RecordMacroBotInput(0);
                 }
                 else if (finalGesture == GestureInputType::Down) {
                     DiveCount++;
-                    if (MacrobotRecordingMode) RecordMacrobotAction("Dive");
+                    if (MacrobotRecordingMode) RecordMacroBotInput(1);
                 }
                 else if (finalGesture == GestureInputType::Left) {
                     LaneLeftCount++;
-                    if (MacrobotRecordingMode) RecordMacrobotAction("ChangeLaneLeft");
+                    if (MacrobotRecordingMode) RecordMacroBotInput(2);
                 }
                 else if (finalGesture == GestureInputType::Right) {
                     LaneRightCount++;
-                    if (MacrobotRecordingMode) RecordMacrobotAction("ChangeLaneRight");
+                    if (MacrobotRecordingMode) RecordMacroBotInput(3);
                 }
             }
             SyboInput_OnGestureInput(_player, finalGesture);
@@ -2923,82 +3113,70 @@ void _CamUpdateMenu(void* player) {
         CamInst = *(void**)((uint64_t)myCam + 0x18);
     }
     if (!CamInst) return;
-    if (CamInst) {
-        if (!aspectInitialized) {
-            AspectSlider = currentAspect;
-            previousAspectSlider = currentAspect;
-            aspectInitialized = true;
-        }
-        if (AspectSlider != previousAspectSlider) {
-            SetAspect(CamInst, AspectSlider);
-            previousAspectSlider = AspectSlider;
-        }
+    void* camTr = get_transform(myCam);
+    if (!aspectInitialized) {
+        AspectSlider = currentAspect;
+        previousAspectSlider = currentAspect;
+        aspectInitialized = true;
     }
-    if (CamInst) {
-        if (ResetAspectClicked) {
-            ResetAspect(CamInst);
-            ResetAspectClicked = false;
-        }
+    if (AspectSlider != previousAspectSlider) {
+        SetAspect(CamInst, AspectSlider);
+        previousAspectSlider = AspectSlider;
+    }
+    if (ResetAspectClicked) {
+        ResetAspect(CamInst);
+        ResetAspectClicked = false;
     }
     if (EnableCamPos && (CameraPosXSlider || CameraPosYSlider || CameraPosZSlider)) {
-        if (PlayerGlobalInstance && myCam) {
+        if (PlayerGlobalInstance && camTr) {
             Vector3 PlayerLocation = get_position(get_transform(PlayerGlobalInstance));
-            if (get_transform(myCam)) { 
-                set_localPosition(
-                    get_transform(myCam),
-                    Vector3(
-                        PlayerLocation.X + CameraPosXSlider,
-                        PlayerLocation.Y + CameraPosYSlider,
-                        PlayerLocation.Z + CameraPosZSlider
-                    )
-                );
-            }
+            set_localPosition(
+                camTr,
+                Vector3(
+                    PlayerLocation.X + CameraPosXSlider,
+                    PlayerLocation.Y + CameraPosYSlider,
+                    PlayerLocation.Z + CameraPosZSlider
+                )
+            );
         }
     }
     if (CameraRotation) {
-        Vector3 PRotation = Vector3(RCamX, RCamY, RCamZ);
-        Quaternion rot = EulerAngles(PRotation.X, PRotation.Y, PRotation.Z);
-        set_rotation(get_transform(myCam), rot);
+        Quaternion rot = EulerAngles(RCamX, RCamY, RCamZ);
+        set_rotation(camTr, rot);
     }
-    if (CamInst) {
-        set_RenderingPath(CamInst, IsDeferredShading ? 3 : -1);
-    }
-    if (CamInst) {
-        SetOrthographic(CamInst, orthographic);
-        if (orthographic) {
-            SetOrthographicSize(CamInst, (orthographicsize + 10.0f) * 4.0f);
-            float orthoNear = nearClip + 4.0f - 501.0f;
-            float orthoFar  = 1100.0f - farClip;
-            if (orthoNear != prevNearClip) {
-                SetNearClipPlane(CamInst, orthoNear);
-                prevNearClip = orthoNear;
-            }
-            if (orthoFar != prevFarClip) {
-                SetFarClipPlane(CamInst, orthoFar);
-                prevFarClip = orthoFar;
-            }
-        } 
-        else {
-            float perspNear = nearClip + 4.0f;
-            float perspFar  = 1100.0f - farClip;
-            if (perspNear != prevNearClip) {
-                SetNearClipPlane(CamInst, perspNear);
-                prevNearClip = perspNear;
-            }
-            if (perspFar != prevFarClip) {
-                SetFarClipPlane(CamInst, perspFar);
-                prevFarClip = perspFar;
-            }
+    set_RenderingPath(CamInst, IsDeferredShading ? 3 : -1);
+    SetOrthographic(CamInst, orthographic);
+    if (orthographic) {
+        SetOrthographicSize(CamInst, (orthographicsize + 10.0f) * 4.0f);
+        float orthoNear = nearClip + 4.0f - 501.0f;
+        float orthoFar  = 1100.0f - farClip;
+        if (orthoNear != prevNearClip) {
+            SetNearClipPlane(CamInst, orthoNear);
+            prevNearClip = orthoNear;
         }
-        OPT_ENTITY(player);
+        if (orthoFar != prevFarClip) {
+            SetFarClipPlane(CamInst, orthoFar);
+            prevFarClip = orthoFar;
+        }
+    } else {
+        float perspNear = nearClip + 4.0f;
+        float perspFar  = 1100.0f - farClip;
+        if (perspNear != prevNearClip) {
+            SetNearClipPlane(CamInst, perspNear);
+            prevNearClip = perspNear;
+        }
+        if (perspFar != prevFarClip) {
+            SetFarClipPlane(CamInst, perspFar);
+            prevFarClip = perspFar;
+        }
     }
-    if (myCam && (CameraSpinbotX || CameraSpinbotY || CameraSpinbotZ)) {
-        Vector3 PRotation = Vector3(RCamX, RCamY, RCamZ);
+    OPT_ENTITY(player);
+    if (CameraSpinbotX || CameraSpinbotY || CameraSpinbotZ) {
         if (CameraSpinbotX) RCamX += CameraSpinbotSpeed;
         if (CameraSpinbotY) RCamY += CameraSpinbotSpeed;
         if (CameraSpinbotZ) RCamZ += CameraSpinbotSpeed;
-        Quaternion rot = EulerAngles(PRotation.X, PRotation.Y, PRotation.Z);
-        set_rotation(get_transform(myCam), rot);
+        Quaternion rot = EulerAngles(RCamX, RCamY, RCamZ);
+        set_rotation(camTr, rot);
     }
 }
 void (*old_CamUpdateGameplay)(void* player);
@@ -3010,119 +3188,107 @@ void _CamUpdateGameplay(void* player) {
     if (myCam) {
         CamInst = *(void**)((uint64_t)myCam + 0x18);
     }
-    if (Freecam && myCam && get_transform(myCam)) {
-        UpdateFreecam(get_transform(myCam));
+    void* camTr = get_transform(myCam);
+    if (Freecam && camTr) {
+        UpdateFreecam(camTr);
         return;
     }
     if (!CamInst) return;
     if (EnableCamPos && (CameraPosXSlider || CameraPosYSlider || CameraPosZSlider)) {
-        if (PlayerGlobalInstance && myCam) {
+        if (PlayerGlobalInstance && camTr) {
             Vector3 PlayerLocation = get_position(get_transform(PlayerGlobalInstance));
-            if (get_transform(myCam)) { 
-                set_localPosition(
-                    get_transform(myCam),
-                    Vector3(
-                        PlayerLocation.X + CameraPosXSlider,
-                        PlayerLocation.Y + CameraPosYSlider,
-                        PlayerLocation.Z + CameraPosZSlider
-                    )
-                );
-            }
+            set_localPosition(
+                camTr,
+                Vector3(
+                    PlayerLocation.X + CameraPosXSlider,
+                    PlayerLocation.Y + CameraPosYSlider,
+                    PlayerLocation.Z + CameraPosZSlider
+                )
+            );
         }
     }
     void* CameraEffectsController = *(void **)((uint64_t)myCam + 0x30);
     if (CameraShakeDurationSlider > 0) {
-            *(float *) ((uint64_t)player + 0xCC) = CameraShakeDurationSlider;
-        }
-        if (CameraShakePowerSlider > 0) {
-            *(float *) ((uint64_t)player + 0x2C) = CameraShakePowerSlider;
-        }
-        if (CameraTiltSlider != 0) {
-            *(float *) ((uint64_t)player + 0xC8) = CameraTiltSlider;
-        }
+        *(float *) ((uint64_t)player + 0xCC) = CameraShakeDurationSlider;
+    }
+    if (CameraShakePowerSlider > 0) {
+        *(float *) ((uint64_t)player + 0x2C) = CameraShakePowerSlider;
+    }
+    if (CameraTiltSlider != 0) {
+        *(float *) ((uint64_t)player + 0xC8) = CameraTiltSlider;
+    }
     if (CameraRotation) {
-        Vector3 PRotation = Vector3(RCamX, RCamY, RCamZ);
-        Quaternion rot = EulerAngles(PRotation.X, PRotation.Y, PRotation.Z);
-        set_rotation(get_transform(myCam), rot);
+        Quaternion rot = EulerAngles(RCamX, RCamY, RCamZ);
+        set_rotation(camTr, rot);
     }
     if (BHopStrafing) {
         CameraRotation = true;
         BHopStrafe();
     }
-    if (CamInst) {
-        set_RenderingPath(CamInst, IsDeferredShading ? 3 : -1);
-    }
+    set_RenderingPath(CamInst, IsDeferredShading ? 3 : -1);
     if (SpawnReviveEffect && CameraEffectsController) {
-    PlayReviveEffect(CameraEffectsController);
-    SpawnReviveEffect = false;
+        PlayReviveEffect(CameraEffectsController);
+        SpawnReviveEffect = false;
     }
     if (TogglePlaySpeedStripes && CameraEffectsController) {
-    Method_PlaySpeedStripes(CameraEffectsController);
-    TogglePlaySpeedStripes = false;
+        Method_PlaySpeedStripes(CameraEffectsController);
+        TogglePlaySpeedStripes = false;
     }
     if (ToggleStopSpeedStripes && CameraEffectsController) {
-    Method_StopSpeedStripes(CameraEffectsController);
-    ToggleStopSpeedStripes = false;
+        Method_StopSpeedStripes(CameraEffectsController);
+        ToggleStopSpeedStripes = false;
     }
-    if (CamInst) {
-        if (!aspectInitialized) {
-            AspectSlider = currentAspect;
-            previousAspectSlider = currentAspect;
-            aspectInitialized = true;
-        }
-        if (AspectSlider != previousAspectSlider) {
-            SetAspect(CamInst, AspectSlider);
-            previousAspectSlider = AspectSlider;
-        }
+    if (!aspectInitialized) {
+        AspectSlider = currentAspect;
+        previousAspectSlider = currentAspect;
+        aspectInitialized = true;
     }
-    if (CamInst) {
-        if (ResetAspectClicked) {
-            ResetAspect(CamInst);
-            ResetAspectClicked = false;
-        }
+    if (AspectSlider != previousAspectSlider) {
+        SetAspect(CamInst, AspectSlider);
+        previousAspectSlider = AspectSlider;
     }
-    if (CamInst) {
-        SetOrthographic(CamInst, orthographic);
-        if (orthographic) {
-            SetOrthographicSize(CamInst, (orthographicsize + 10.0f) * 4.0f);
-            float orthoNear = nearClip + 4.0f - 501.0f;
-            float orthoFar  = 1100.0f - farClip;
-            if (orthoNear != prevNearClip) {
-                SetNearClipPlane(CamInst, orthoNear);
-                prevNearClip = orthoNear;
-            }
-            if (orthoFar != prevFarClip) {
-                SetFarClipPlane(CamInst, orthoFar);
-                prevFarClip = orthoFar;
-            }
-        } 
-        else {
-            float perspNear = nearClip + 4.0f;
-            float perspFar  = 1100.0f - farClip;
-            if (perspNear != prevNearClip) {
-                SetNearClipPlane(CamInst, perspNear);
-                prevNearClip = perspNear;
-            }
-            if (perspFar != prevFarClip) {
-                SetFarClipPlane(CamInst, perspFar);
-                prevFarClip = perspFar;
-            }
+    if (ResetAspectClicked) {
+        ResetAspect(CamInst);
+        ResetAspectClicked = false;
+    }
+    SetOrthographic(CamInst, orthographic);
+    if (orthographic) {
+        SetOrthographicSize(CamInst, (orthographicsize + 10.0f) * 4.0f);
+        float orthoNear = nearClip + 4.0f - 501.0f;
+        float orthoFar  = 1100.0f - farClip;
+        if (orthoNear != prevNearClip) {
+            SetNearClipPlane(CamInst, orthoNear);
+            prevNearClip = orthoNear;
+        }
+        if (orthoFar != prevFarClip) {
+            SetFarClipPlane(CamInst, orthoFar);
+            prevFarClip = orthoFar;
+        }
+    } else {
+        float perspNear = nearClip + 4.0f;
+        float perspFar  = 1100.0f - farClip;
+        if (perspNear != prevNearClip) {
+            SetNearClipPlane(CamInst, perspNear);
+            prevNearClip = perspNear;
+        }
+        if (perspFar != prevFarClip) {
+            SetFarClipPlane(CamInst, perspFar);
+            prevFarClip = perspFar;
         }
     }
     if (PlayerGlobalInstance && firstPerson) {
         Vector3 PlayerLocation = get_position(get_transform(PlayerGlobalInstance));
         set_localPosition(
-            get_transform(myCam),
-            Vector3(PlayerLocation.X, PlayerLocation.Y + 10.0f, PlayerLocation.Z)
+            camTr,
+            Vector3(PlayerLocation.X, PlayerLocation.Y + 10.0f, PlayerLocation.Z - 180.0f)
         );
     }
-    if (myCam && (CameraSpinbotX || CameraSpinbotY || CameraSpinbotZ)) {
-        Vector3 PRotation = Vector3(RCamX, RCamY, RCamZ);
+    if (CameraSpinbotX || CameraSpinbotY || CameraSpinbotZ) {
         if (CameraSpinbotX) RCamX += CameraSpinbotSpeed;
         if (CameraSpinbotY) RCamY += CameraSpinbotSpeed;
         if (CameraSpinbotZ) RCamZ += CameraSpinbotSpeed;
-        Quaternion rot = EulerAngles(PRotation.X, PRotation.Y, PRotation.Z);
-        set_rotation(get_transform(myCam), rot);
+        Quaternion rot = EulerAngles(RCamX, RCamY, RCamZ);
+        set_rotation(camTr, rot);
     }
     OPT_ENTITY(player);
 }
@@ -3422,6 +3588,12 @@ void OnRunStart() {
     }
     lastSetSeedsInput = SetSeedsInput;
     prepareRouteNextMap = false;
+    if (MacrobotRecordingMode || MacrobotPlaybackMode) {
+        MacroBotFrameCounter = 0;
+        MacroBotPlaybackInputIdx = 0;
+        MacroBotPlaybackSnapIdx = 0;
+        MacroBotDriftAmount = 0.0f;
+    }
 }
 void (*orig_StartRun)(void *instance);
 void hooked_StartRun(void *instance) {
@@ -3497,6 +3669,8 @@ void TryToActivateHoverboard(void *instance ) {
     if (instance != NULL && IsTryToActivateHoverboard) {
             return;
     }
+    if (MacrobotPlaybackMode) return;
+    if (MacrobotRecordingMode) RecordMacroBotInput(4);
     old_TryToActivateHoverboard(instance);
 }
 void (*old_ShowSneakers)(void *instance, bool show);
@@ -3739,8 +3913,9 @@ void Update_GuardAndDogBehaviour(void *instance) {
         if (IsUpdate_GuardAndDogBehaviour) {
             return;
         }
+        void* policeTr = get_transform(instance);
         if(isLocalPoliceSizeX || isLocalPoliceSizeY || isLocalPoliceSizeZ) { 
-            set_localScale(get_transform(instance), Vector4(isLocalPoliceSizeX, isLocalPoliceSizeY, isLocalPoliceSizeZ));
+            set_localScale(policeTr, Vector4(isLocalPoliceSizeX, isLocalPoliceSizeY, isLocalPoliceSizeZ));
         }
         static bool wasCatchupActive = false;
         bool isCatchupActive = (PlayAsPoliceman || ChasePoliceman);
@@ -3768,15 +3943,15 @@ void Update_GuardAndDogBehaviour(void *instance) {
             *(float *) ((uint64_t) instance + 0x24) = INFINITY;
         }
         if (IsSpinbotPoliceX || IsSpinbotPoliceY || IsSpinbotPoliceZ) {
-            RotateXYZ(get_transform(instance), IsSpinbotPoliceX ? isPoliceSpinbotSpeedValueX : 0.0f, IsSpinbotPoliceY ? isPoliceSpinbotSpeedValueY : 0.0f, IsSpinbotPoliceZ ? isPoliceSpinbotSpeedValueZ : 0.0f);
+            RotateXYZ(policeTr, IsSpinbotPoliceX ? isPoliceSpinbotSpeedValueX : 0.0f, IsSpinbotPoliceY ? isPoliceSpinbotSpeedValueY : 0.0f, IsSpinbotPoliceZ ? isPoliceSpinbotSpeedValueZ : 0.0f);
         }
         if (IsSpinbotPoliceCrazy){
-            RotateXYZ(get_transform(instance), 50.0f, 180.0f, 360.0f);
+            RotateXYZ(policeTr, 50.0f, 180.0f, 360.0f);
         }
         if (PoliceRotation) {
             Vector3 PRotation = Vector3(RPoliceY, RPoliceZ, RPoliceX);
             Quaternion PlayerRotation = EulerAngles(PRotation.X, PRotation.Y, PRotation.Z);
-            set_rotation(get_transform(instance), PlayerRotation);
+            set_rotation(policeTr, PlayerRotation);
         }
         void* _guardAndDogGraphics = *(void **)((uint64_t)instance + 0x60);
         void* _guardAnimator = *(void **)((uint64_t)_guardAndDogGraphics + 0x18);
@@ -3886,8 +4061,9 @@ if (instance != NULL && CoinLengthSlider > 0) {
 void (*old_MovingTrain_Update)(void *instance);
 void MovingTrain_Update(void *instance) {
     if (instance != NULL) {
+        void* trainTr = get_transform(instance);
         if(isLocalTrainSizeX || isLocalTrainSizeY || isLocalTrainSizeZ){ 
-            set_localScale(get_transform(instance), Vector4(isLocalTrainSizeX, isLocalTrainSizeY, isLocalTrainSizeZ));
+            set_localScale(trainTr, Vector4(isLocalTrainSizeX, isLocalTrainSizeY, isLocalTrainSizeZ));
         }
         if (TrainSpeedSlider) {
             *(float *) ((uint64_t) instance + 0xB0) = TrainSpeedSlider;
@@ -3898,31 +4074,43 @@ void MovingTrain_Update(void *instance) {
         if (AllowTrainRotation) {
             Vector3 PRotation = Vector3(RTrainY, RTrainZ, RTrainX);
             Quaternion PlayerRotation = EulerAngles(PRotation.X, PRotation.Y, PRotation.Z);
-            set_rotation(get_transform(instance), PlayerRotation);
+            set_rotation(trainTr, PlayerRotation);
         }
         if(IsSpinbotTrainX) {
-        RotateXYZ(get_transform(instance), SpinbotTrainX, 0, 0);
+        RotateXYZ(trainTr, SpinbotTrainX, 0, 0);
         }
         if(IsSpinbotTrainY) {
-        RotateXYZ(get_transform(instance), 0, SpinbotTrainY, 0);
+        RotateXYZ(trainTr, 0, SpinbotTrainY, 0);
         }
         if(IsSpinbotTrainZ) {
-        RotateXYZ(get_transform(instance), 0, 0, SpinbotTrainZ);
+        RotateXYZ(trainTr, 0, 0, SpinbotTrainZ);
         }
         if(IsSpinbotTrainCrazy) {
-        RotateXYZ(get_transform(instance), 50.0f, 180.0f, 360.0f);
+        RotateXYZ(trainTr, 50.0f, 180.0f, 360.0f);
         }       
     }
     old_MovingTrain_Update(instance);
 }
 void (*orig_CheckSwipeDir)(void* instance, int swipeDir);
 void hook_CheckSwipeDir(void* instance, int swipeDir) {
+    if (MacrobotPlaybackMode) return;
     if (instance != NULL) {
         if (ChaosMirrorControls) {
             if (swipeDir == 3) swipeDir = 4;
             else if (swipeDir == 4) swipeDir = 3;
             else if (swipeDir == 1) swipeDir = 2;
             else if (swipeDir == 2) swipeDir = 1;
+        }
+        if (MacrobotRecordingMode) {
+            uint8_t action = 255;
+            switch (swipeDir) {
+                case 1: action = 0; break;
+                case 2: action = 1; break;
+                case 3: action = 2; break;
+                case 4: action = 3; break;
+                case 7: action = 4; break;
+            }
+            if (action != 255) RecordMacroBotInput(action);
         }
     }    
     orig_CheckSwipeDir(instance, swipeDir);
@@ -4015,6 +4203,7 @@ void Update_CameraRigController(void *instance) {
     }
     old_Update_CameraRigController(instance);
 }
+
 void* hack_thread(void*) {
     while (!isLibraryLoaded(targetLibName)) {
         sleep(1);
@@ -4233,6 +4422,10 @@ void* hack_thread(void*) {
         PrepareRoute = (void (*)(void *))getAbsoluteAddress("libil2cpp.so", 0xDAA14C);
         Jump = (bool (*)(void *))getAbsoluteAddress("libil2cpp.so", 0xF74D60);
         Dive = (bool (*)(void *))getAbsoluteAddress("libil2cpp.so", 0xF75748);
+        Physics_Raycast_Hit = (bool (*)(Vector3, Vector3, RaycastHit*, float))getAbsoluteAddress("libil2cpp.so", 0x221A380);
+        RaycastHit_get_collider = (void* (*)(RaycastHit*))getAbsoluteAddress("libil2cpp.so", 0x221C0C0);
+        Component_get_gameObject = (void* (*)(void*))getAbsoluteAddress("libil2cpp.so", 0x141EB6C);
+        Object_get_name = (monoString* (*)(void*))getAbsoluteAddress("libil2cpp.so", 0x19A7DC0);
         ChangeLane = (bool (*)(void *, int))getAbsoluteAddress("libil2cpp.so", 0xF75CE4);
         SetCurrency = (void (*)(void *, int, int))getAbsoluteAddress("libil2cpp.so", 0xE20050);
         WordHuntLetterPickedUp = (void (*)(void *))getAbsoluteAddress("libil2cpp.so", 0xD093EC);
@@ -4335,9 +4528,9 @@ Java_meina_ai_modmenu_FloatingModMenuService_getFeatureList(JNIEnv *env, jobject
             OBFUSCATE("9_CollapseAdd_SeekBar_Color G_0_255"),
             OBFUSCATE("10_CollapseAdd_SeekBar_Color B_0_255"),
             OBFUSCATE("Collapse_Map"),
-            OBFUSCATE("CollapseAdd_ButtonLink_Seeds Documentation_https:
+            //OBFUSCATE("CollapseAdd_ButtonLink_Seeds Documentation_https:
             OBFUSCATE("11_CollapseAdd_InputValue_Seeds"),
-            OBFUSCATE("407_CollapseAdd_Spinner_City Selector_Marrakesh,Seoul 2019,Amsterdam,Barcelona,Berlin,Copenhagen,Copenhagen Viking,Copenhagen Superrunner,Monaco,Zurich,Miami,Moscow,Rio,San Francisco,Sydney,The North Pole,Tokyo,Bali,Arabia,Bangkok,Buenos Aires,Cairo,Chicago,Hawaii,Hong Kong,Iceland,Peru,Beijing,Houston,St. Petersburg,Edinburgh,Little Rock,Miami NFL,Cambridge Halloween,Seattle,Space Station,Journey to the East,Oxford,Mumbai,New York,New York Play2Plant,Paris,Changan,Venice Beach,Las Vegas,Subway Classic,Vancouver Spring,Vancouver Autumn,Lunar New Year,Subway City,Greece,Shenzhen"),
+            OBFUSCATE("407_CollapseAdd_Spinner_City Selector_Marrakesh,Seoul 2019,Amsterdam,Barcelona,Berlin,Copenhagen,Copenhagen Viking,Copenhagen Superrunner,Monaco,Zurich,Miami,Moscow,Rio,San Francisco,Sydney,The North Pole,Tokyo,Bali,Arabia,Bangkok,Buenos Aires,Cairo,Chicago,Hawaii,Hong Kong,Iceland,Peru,Beijing,Houston,St. Petersburg,Edinburgh,Little Rock,Miami NFL,Cambridge Halloween,Seattle,Space Station,Journey to the East,Oxford,Mumbai,New York,New York Play2Plant,Paris,Changan,Venice Beach,Las Vegas,Subway Classic,Vancouver Spring,Sky City,Lunar New Year,Subway City,Greece,Shenzhen"),
             OBFUSCATE("378_CollapseAdd_Button_Change City"),
             OBFUSCATE("408_CollapseAdd_CheckBox_Randomize City On Death"),
             OBFUSCATE("12_CollapseAdd_CheckBox_Remove All Coins And Powerups"),
@@ -4430,6 +4623,7 @@ Java_meina_ai_modmenu_FloatingModMenuService_getFeatureList(JNIEnv *env, jobject
             OBFUSCATE("36_CollapseAdd_InputValue_Score Multiplier"),
             OBFUSCATE("CollapseAdd_Category_Input"),
             OBFUSCATE("390_CollapseAdd_CheckBox_Enable Keyboard Input"),
+            OBFUSCATE("523_CollapseAdd_CheckBox_Smart Auto-Dodge"),
             OBFUSCATE("247_CollapseAdd_CheckBox_Auto Bunny Hopping"),
             OBFUSCATE("248_CollapseAdd_CheckBox_Auto Dive"),
             OBFUSCATE("291_CollapseAdd_CheckBox_Auto Change Lane Right"),
@@ -4618,6 +4812,7 @@ Java_meina_ai_modmenu_FloatingModMenuService_getFeatureList(JNIEnv *env, jobject
             OBFUSCATE("68_CollapseAdd_SeekBar_Camera Shake Duration_0_999"),
             OBFUSCATE("260_CollapseAdd_SeekBar_Camera Shake Power_0_500"),
             OBFUSCATE("119_CollapseAdd_SeekBar_Camera FOV_1_180"),
+            OBFUSCATE("430_CollapseAdd_SeekBar_Camera Spin Duration_1_50"),
             OBFUSCATE("134_CollapseAdd_SeekBar_Background Distance_0_5000"),
             OBFUSCATE("289_CollapseAdd_SeekBar_Camera Tilt_-300_300"),
             OBFUSCATE("380_CollapseAdd_Button_Spawn Revive Effect"),
@@ -4662,6 +4857,7 @@ Java_meina_ai_modmenu_FloatingModMenuService_getFeatureList(JNIEnv *env, jobject
             OBFUSCATE("427_CollapseAdd_SeekBar_Spinbot Z Speed_1_100"),
             OBFUSCATE("CollapseAdd_Category_Timescale"),
             OBFUSCATE("277_CollapseAdd_InputFloat_Custom Timescale"),
+            OBFUSCATE("604_CollapseAdd_CheckBox_Sync Audio With Timescale"),
             OBFUSCATE("507_CollapseAdd_CheckBox_Change Audio Speed"),
             OBFUSCATE("284_CollapseAdd_InputFloat_Audio Speedhack"),
             OBFUSCATE("70_RadioButton_CollapseAdd_Timescale Selector_OFF,0.75,0.5,0.4,0.25,0.2,0.1,0.05,1.5,2.0,2.5,3.0,5.0,10.0"),           
@@ -4676,7 +4872,12 @@ Java_meina_ai_modmenu_FloatingModMenuService_getFeatureList(JNIEnv *env, jobject
             OBFUSCATE("75_CollapseAdd_CheckBox_No Pogostick Pickup"), 
             OBFUSCATE("CollapseAdd_Category_Macrobot"),
             OBFUSCATE("397_CollapseAdd_Spinner_Macrobot Status:_Idle Mode,Record Mode,Playback Mode"),
+            OBFUSCATE("700_CollapseAdd_Button_Save Recording"),
+            OBFUSCATE("701_CollapseAdd_Button_Load Recording"),
+            OBFUSCATE("702_CollapseAdd_Button_Clear Recording"),
             OBFUSCATE("CollapseAdd_Category_Overlay"),
+            OBFUSCATE("600_CollapseAdd_CheckBox_Show Game FPS"),
+            OBFUSCATE("601_RadioButton_CollapseAdd_Game FPS Anchor_Top Left,Top Center,Top Right,Center Left,Center,Center Right,Bottom Left,Bottom Center,Bottom Right"),
             OBFUSCATE("334_CollapseAdd_CheckBox_Show Swipe Counter"),
             OBFUSCATE("357_CollapseAdd_CheckBox_Show Swipe Per Second Counter"),
             OBFUSCATE("358_CollapseAdd_CheckBox_Combine Counter"),
@@ -4689,8 +4890,10 @@ Java_meina_ai_modmenu_FloatingModMenuService_getFeatureList(JNIEnv *env, jobject
             OBFUSCATE("517_RadioButton_CollapseAdd_System Time Anchor_Top Left,Top Center,Top Right,Center Left,Center,Center Right,Bottom Left,Bottom Center,Bottom Right"),
             OBFUSCATE("398_CollapseAdd_CheckBox_Show Macrobot Info"),
             OBFUSCATE("518_RadioButton_CollapseAdd_Macrobot Info Anchor_Top Left,Top Center,Top Right,Center Left,Center,Center Right,Bottom Left,Bottom Center,Bottom Right"),
-            OBFUSCATE("417_CollapseAdd_CheckBox_Show Player Position"),
-            OBFUSCATE("519_RadioButton_CollapseAdd_Player Position Anchor_Top Left,Top Center,Top Right,Center Left,Center,Center Right,Bottom Left,Bottom Center,Bottom Right"),
+            OBFUSCATE("417_CollapseAdd_CheckBox_Show Player Debug Info"),
+            OBFUSCATE("519_RadioButton_CollapseAdd_Player Debug Info Anchor_Top Left,Top Center,Top Right,Center Left,Center,Center Right,Bottom Left,Bottom Center,Bottom Right"),
+            OBFUSCATE("602_CollapseAdd_CheckBox_Show Cheat Indicator"),
+            OBFUSCATE("603_RadioButton_CollapseAdd_Cheat Indicator Anchor_Top Left,Top Center,Top Right,Center Left,Center,Center Right,Bottom Left,Bottom Center,Bottom Right"),
             OBFUSCATE("CollapseAdd_Category_Overlay Customization"),
             OBFUSCATE("400_CheckBox_CollapseAdd_Text Outline"),
             OBFUSCATE("520_CheckBox_CollapseAdd_Text Rainbow"),      
@@ -4841,6 +5044,9 @@ Java_meina_ai_modmenu_Preferences_Changes(JNIEnv *env, jclass clazz, jobject obj
                     setShader("_MainTex");
                     break;
                     }
+            break;
+        case 600:
+            ShowFPS = boolean;
             break;
         case 1:
         chams = !chams;
@@ -5391,6 +5597,9 @@ Java_meina_ai_modmenu_Preferences_Changes(JNIEnv *env, jclass clazz, jobject obj
         case 292:
         AutoLeft = boolean;
         break;
+        case 523:
+        SmartAutoDodge = boolean;
+        break;
         case 332:
         NoLaneChangeDelay = boolean;
         break;
@@ -5752,6 +5961,9 @@ Java_meina_ai_modmenu_Preferences_Changes(JNIEnv *env, jclass clazz, jobject obj
         case 168:
         CurveX = (float)value * 0.0005f;
         break;    
+        case 430:
+        CameraSpinDurationSlider = (float)value / 10.0f;
+        break;
         case 169:
         CurveY = (float)value * 0.0005f;
         break;
@@ -6773,20 +6985,37 @@ Java_meina_ai_modmenu_Preferences_Changes(JNIEnv *env, jclass clazz, jobject obj
             case 0:
                 MacrobotRecordingMode = false;
                 MacrobotPlaybackMode = false;
+                if (set_targetFrameRate) set_targetFrameRate(-1);
                 break;
             case 1:
                 MacrobotRecordingMode = true;
                 MacrobotPlaybackMode = false;
+                if (set_targetFrameRate) set_targetFrameRate(60);
                 break;
             case 2:
                 MacrobotRecordingMode = false;
                 MacrobotPlaybackMode = true;
+                if (set_targetFrameRate) set_targetFrameRate(60);
+                if (MacroBotRecordedSeed != 0) {
+                    SetSeedsInput = MacroBotRecordedSeed;
+                }
                 break;
             default:
                 MacrobotRecordingMode = false;
                 MacrobotPlaybackMode = false;
+                MacrobotRenderMode = false;
+                if (set_targetFrameRate) set_targetFrameRate(-1);
                 break;
         }
+        break;
+        case 700:
+        MacroBotSaveRequested = true;
+        break;
+        case 701:
+        MacroBotLoadRequested = true;
+        break;
+        case 702:
+        MacroBotClearRequested = true;
         break;
         case 401:
         ChaosMirrorControls = boolean;
@@ -6854,6 +7083,12 @@ Java_meina_ai_modmenu_Preferences_Changes(JNIEnv *env, jclass clazz, jobject obj
         break;
         case 417:
         ShowPlayerPosition = boolean;
+        break;
+        case 602:
+        ShowCheatIndicator = boolean;
+        break;
+        case 604:
+        SyncAudioWithTimescale = boolean;
         break;
         case 86:
         PowerupLevelSlider = value;
@@ -7554,6 +7789,36 @@ Java_meina_ai_modmenu_Preferences_Changes(JNIEnv *env, jclass clazz, jobject obj
             }
             break;
         }
+        case 601: 
+        {
+            switch (value) {
+                case 1: FpsAnchor = Anchor::TOP_LEFT; break;
+                case 2: FpsAnchor = Anchor::TOP_CENTER; break;
+                case 3: FpsAnchor = Anchor::TOP_RIGHT; break;
+                case 4: FpsAnchor = Anchor::CENTER_LEFT; break;
+                case 5: FpsAnchor = Anchor::CENTER; break;
+                case 6: FpsAnchor = Anchor::CENTER_RIGHT; break;
+                case 7: FpsAnchor = Anchor::BOTTOM_LEFT; break;
+                case 8: FpsAnchor = Anchor::BOTTOM_CENTER; break;
+                case 9: FpsAnchor = Anchor::BOTTOM_RIGHT; break;
+            }
+            break;
+        }
+        case 603: 
+        {
+            switch (value) {
+                case 1: CheatIndicatorAnchor = Anchor::TOP_LEFT; break;
+                case 2: CheatIndicatorAnchor = Anchor::TOP_CENTER; break;
+                case 3: CheatIndicatorAnchor = Anchor::TOP_RIGHT; break;
+                case 4: CheatIndicatorAnchor = Anchor::CENTER_LEFT; break;
+                case 5: CheatIndicatorAnchor = Anchor::CENTER; break;
+                case 6: CheatIndicatorAnchor = Anchor::CENTER_RIGHT; break;
+                case 7: CheatIndicatorAnchor = Anchor::BOTTOM_LEFT; break;
+                case 8: CheatIndicatorAnchor = Anchor::BOTTOM_CENTER; break;
+                case 9: CheatIndicatorAnchor = Anchor::BOTTOM_RIGHT; break;
+            }
+            break;
+        }
         case 520:
         TextRainbow = boolean;
         break;
@@ -7563,6 +7828,7 @@ Java_meina_ai_modmenu_Preferences_Changes(JNIEnv *env, jclass clazz, jobject obj
         case 522:
         TextRainbowSpeed = value;
         break;
+
       }
     }
 __attribute__((constructor))
